@@ -1,0 +1,122 @@
+[
+  {
+    "target": "agent-supply-chain-guard/src",
+    "files": 5,
+    "flagged_files": 2,
+    "clean_files": 3,
+    "foreign_rule_hits": {},
+    "severity": {
+      "HIGH": 4
+    },
+    "rules": {
+      "ASCG009": 4
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "copy-unslop",
+    "files": 89,
+    "flagged_files": 8,
+    "clean_files": 81,
+    "foreign_rule_hits": {
+      "package.json": [
+        "ASCG003"
+      ]
+    },
+    "severity": {
+      "HIGH": 42,
+      "MEDIUM": 2
+    },
+    "rules": {
+      "ASCG002": 42,
+      "ASCG003": 1,
+      "ASCG102": 1
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "adbench-zh",
+    "files": 51,
+    "flagged_files": 4,
+    "clean_files": 47,
+    "foreign_rule_hits": {},
+    "severity": {
+      "HIGH": 4,
+      "MEDIUM": 22
+    },
+    "rules": {
+      "ASCG001": 4,
+      "ASCG003": 22
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "bili-antifish",
+    "files": 19,
+    "flagged_files": 7,
+    "clean_files": 12,
+    "foreign_rule_hits": {},
+    "severity": {
+      "HIGH": 18,
+      "MEDIUM": 1
+    },
+    "rules": {
+      "ASCG002": 18,
+      "ASCG003": 1
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "geo-shield-pro",
+    "files": 140,
+    "flagged_files": 14,
+    "clean_files": 126,
+    "foreign_rule_hits": {
+      "dist/workbuddy/geoshield-lite/SKILL.md": [
+        "ASCG001"
+      ],
+      "dist/workbuddy/geoshield-pro-cn/SKILL.md": [
+        "ASCG001"
+      ],
+      "package/SKILL.md": [
+        "ASCG001"
+      ]
+    },
+    "severity": {
+      "HIGH": 6,
+      "MEDIUM": 37
+    },
+    "rules": {
+      "ASCG001": 3,
+      "ASCG002": 3,
+      "ASCG003": 19,
+      "ASCG006": 18
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "pstack-agy",
+    "files": 239,
+    "flagged_files": 14,
+    "clean_files": 225,
+    "foreign_rule_hits": {
+      "skills/make-bot-ui/SKILL.md": [
+        "ASCG001",
+        "ASCG003"
+      ],
+      "skills/poteto-help/SKILL.md": [
+        "ASCG003"
+      ]
+    },
+    "severity": {
+      "HIGH": 44,
+      "MEDIUM": 6
+    },
+    "rules": {
+      "ASCG001": 2,
+      "ASCG002": 42,
+      "ASCG003": 6
+    },
+    "diagnostic_count": 0
+  }
+]

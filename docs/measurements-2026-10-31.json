@@ -1,0 +1,70 @@
+[
+  {
+    "target": "agent-supply-chain-guard/src",
+    "files": 5,
+    "flagged_files": 0,
+    "clean_files": 5,
+    "foreign_rule_hits": {},
+    "severity": {},
+    "rules": {},
+    "diagnostic_count": 0
+  },
+  {
+    "target": "agent-supply-chain-guard/tests",
+    "files": 12,
+    "flagged_files": 2,
+    "clean_files": 10,
+    "foreign_rule_hits": {},
+    "severity": {
+      "HIGH": 4
+    },
+    "rules": {
+      "ASCG001": 4
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "bili-antifish",
+    "files": 14,
+    "flagged_files": 4,
+    "clean_files": 10,
+    "foreign_rule_hits": {},
+    "severity": {
+      "HIGH": 10,
+      "MEDIUM": 1
+    },
+    "rules": {
+      "ASCG002": 10,
+      "ASCG003": 1
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "kimi-rc",
+    "files": 6,
+    "flagged_files": 2,
+    "clean_files": 4,
+    "foreign_rule_hits": {},
+    "severity": {
+      "MEDIUM": 2
+    },
+    "rules": {
+      "ASCG003": 2
+    },
+    "diagnostic_count": 0
+  },
+  {
+    "target": "get_jobs",
+    "files": 527,
+    "flagged_files": 59,
+    "clean_files": 468,
+    "foreign_rule_hits": {},
+    "severity": {
+      "MEDIUM": 59
+    },
+    "rules": {
+      "ASCG003": 59
+    },
+    "diagnostic_count": 0
+  }
+]
