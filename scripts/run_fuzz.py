@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Adversarial Fuzzing, ReDoS Probing & Throughput Benchmark for ASCG.
 
 Zero external dependencies (stdlib + ascg public modules only).
@@ -599,10 +598,11 @@ def run_probes(budget_ms: float) -> tuple[list[dict[str, object]], int, int]:
                             if not any("total limit" in d for a in arts for d in a.diagnostics):
                                 status = "FAIL(total archive budget not enforced)"
                                 crashes += 1
-                        elif name == "vsix-dot-slash-ascg203":
-                            if not any(f.rule_id == "ASCG203" for f in analyze(arts).findings):
-                                status = "FAIL(dot-slash ASCG203 bypassed)"
-                                crashes += 1
+                        elif name == "vsix-dot-slash-ascg203" and not any(
+                            f.rule_id == "ASCG203" for f in analyze(arts).findings
+                        ):
+                            status = "FAIL(dot-slash ASCG203 bypassed)"
+                            crashes += 1
                     except ValueError:
                         # Expected for corrupt archive
                         if name != "vsix-corrupt-bytes":

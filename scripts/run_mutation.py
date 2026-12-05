@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Zero-dependency Python AST Mutation Testing engine for ASCG.
 
 Generates real Python AST mutations across src/ascg/{inventory,reporting,cli,analysis}.py
