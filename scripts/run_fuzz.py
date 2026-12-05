@@ -499,7 +499,7 @@ def run_probes(budget_ms: float) -> tuple[list[dict[str, object]], int, int]:
     # VSIX edge probes: empty member, corrupt archive, spoofed CD size, forged CD+CRC, multi-member budget, ./ normalization
     buf_empty_member = io.BytesIO()
     with zipfile.ZipFile(buf_empty_member, "w") as zf:
-        zf.writestr("", "eval('1')")
+        zf.writestr(zipfile.ZipInfo(""), "eval('1')")
         zf.writestr(".", "eval('1')")
         zf.writestr("ok.py", "eval('1')")
     probes.append(("vsix-empty-and-dot-member", buf_empty_member.getvalue(), "vsix"))

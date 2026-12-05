@@ -65,7 +65,7 @@ def test_vsix_exact_boundaries_and_malformed_members(tmp_path: Path) -> None:
     # Kills INV-018 (> MAX_FILE_BYTES -> >=) and empty/dot member crash regression
     vsix_exact = tmp_path / "exact.vsix"
     with zipfile.ZipFile(vsix_exact, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("", "eval('1')")
+        zf.writestr(zipfile.ZipInfo(""), "eval('1')")
         zf.writestr(".", "eval('1')")
         zf.writestr("exact.txt", b"a" * MAX_FILE_BYTES)
         zf.writestr("over.txt", b"a" * (MAX_FILE_BYTES + 1))
