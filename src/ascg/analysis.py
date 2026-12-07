@@ -2198,11 +2198,41 @@ def _normalize_rel_posix(path: str) -> str:
     return "" if norm == "." else norm
 
 
+_MAX_JSON_DEPTH = 256
+
+
+def _json_exceeds_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+    return False
+
+
 def _is_mcp_json_text(text: str) -> bool:
     if '"mcpServers"' not in text:
         return False
+    raw = text.lstrip("\ufeff")
+    if _json_exceeds_depth(raw):
+        return False
     try:
-        parsed = json.loads(text.lstrip("\ufeff"))
+        parsed = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
         return False
     return isinstance(parsed, dict) and "mcpServers" in parsed
@@ -2401,8 +2431,15 @@ def _parse_json_artifact(
     artifact: Artifact,
     diagnostics: list[str] | None,
 ) -> tuple[bool, object]:
+    raw = artifact.text.lstrip("\ufeff")
+    if _json_exceeds_depth(raw):
+        if diagnostics is not None:
+            diagnostics.append(
+                f"{artifact.path}: JSON parse failed: nesting depth exceeds {_MAX_JSON_DEPTH}"
+            )
+        return False, None
     try:
-        return True, json.loads(artifact.text.lstrip("\ufeff"))
+        return True, json.loads(raw)
     except json.JSONDecodeError as err:
         if diagnostics is not None:
             diagnostics.append(f"{artifact.path}: JSON parse failed: {err.msg} at line {err.lineno}")
