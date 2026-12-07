@@ -48,9 +48,16 @@ def test_vsix_path_traversal_entries_are_skipped(tmp_path: Path) -> None:
         },
     )
 
-    paths = [a.path for a in discover(vsix)]
+    artifacts = discover(vsix)
+    normal = [a for a in artifacts if a.kind != "skipped"]
+    skipped = [a for a in artifacts if a.kind == "skipped"]
 
-    assert paths == ["extension/package.json"]
+    assert [a.path for a in normal] == ["extension/package.json"]
+    assert len(skipped) == 3
+    assert all(a.text == "" and any("Archive path traversal" in d for d in a.diagnostics) for a in skipped)
+    findings = analyze(artifacts).findings
+    assert len([f for f in findings if f.rule_id == "ASCG204" and f.severity == "CRITICAL"]) == 3
+    assert not any(f.rule_id == "ASCG002" for f in findings)
 
 
 def test_vsix_rejects_dependency_dirs_and_binary_payloads(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import struct
@@ -27,13 +28,25 @@ class Artifact:
     diagnostics: tuple[str, ...] = ()
 
 
+_MCP_CONFIG_NAMES = frozenset({
+    "claude_desktop_config.json",
+    "cline_mcp_settings.json",
+    "mcp.json",
+    "mcp_config.json",
+    "mcp_servers.json",
+})
+_NUL_DIAGNOSTIC = "Embedded NUL bytes stripped (obfuscation/smuggling)"
+_ZIP_SLIP_PREFIX = "Archive path traversal entry rejected"
+
+
 def kind_for(path: Path) -> str:
+    lowered = path.name.lower()
     suffix = path.suffix.lower()
-    if path.name == "SKILL.md":
+    if lowered == "skill.md":
         return "skill"
-    if path.name == "package.json":
+    if lowered == "package.json":
         return "extension"
-    if "mcp" in path.name.lower() and suffix == ".json":
+    if suffix == ".json" and ("mcp" in lowered or lowered in _MCP_CONFIG_NAMES):
         return "mcp"
     if suffix in {".py", ".js", ".ts", ".mjs", ".cjs", ".ps1", ".sh"}:
         return {".py": "python"}.get(suffix, "script")
@@ -55,11 +68,29 @@ def is_scannable(name: str) -> bool:
     return Path(name).suffix.lower() in TEXT_SUFFIXES or Path(name).name in TEXT_NAMES
 
 
+def _has_mcp_servers(text: str) -> bool:
+    if '"mcpServers"' not in text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and "mcpServers" in parsed
+
+
 def to_artifact(relative: str, raw: bytes) -> Artifact:
     path = Path(relative)
+    kind = kind_for(path)
+    diagnostics: tuple[str, ...] = ()
     if b"\0" in raw:
-        return Artifact(relative, kind_for(path), "", ("Binary content skipped",))
-    return Artifact(relative, kind_for(path), raw.decode("utf-8", errors="replace"))
+        if not is_scannable(relative):
+            return Artifact(relative, kind, "", ("Binary content skipped",))
+        raw = raw.replace(b"\0", b"")
+        diagnostics = (_NUL_DIAGNOSTIC,)
+    text = raw.decode("utf-8-sig", errors="replace")
+    if kind == "manifest" and path.suffix.lower() == ".json" and _has_mcp_servers(text):
+        kind = "mcp"
+    return Artifact(relative, kind, text, diagnostics)
 
 
 def discover(target: str | Path) -> list[Artifact]:
@@ -96,12 +127,19 @@ def discover(target: str | Path) -> list[Artifact]:
 _TAMPER_DIAGNOSTIC = "Archive header mismatch (parser differential tampering)"
 
 
-def _read_vsix_member(
-    archive: zipfile.ZipFile,
+def _is_zip_slip_path(raw_name: str) -> bool:
+    if raw_name.startswith("/") or ".." in raw_name.split("/"):
+        return True
+    relative = posixpath.normpath(raw_name)
+    if relative == ".":
+        return False
+    return ":" in relative.split("/")[0]
+
+
+def _read_lfh_header(
     raw_fp: BinaryIO,
     info: zipfile.ZipInfo,
-    total_bytes: int,
-) -> tuple[bytes, int, int, bool]:
+) -> tuple[int, int, int, int, int, str, int]:
     raw_fp.seek(info.header_offset)
     lfh = raw_fp.read(30)
     if len(lfh) < 30 or lfh[:4] != b"PK\x03\x04":
@@ -119,20 +157,44 @@ def _read_vsix_member(
         fname_len,
         extra_len,
     ) = struct.unpack("<4sHHHHHIIIHH", lfh)
+    fname_bytes = raw_fp.read(fname_len)
+    if len(fname_bytes) < fname_len:
+        raise zipfile.BadZipFile("Truncated local file header filename")
+    lfh_name = (
+        fname_bytes.decode("utf-8", errors="replace")
+        if (lfh_flags & 0x800)
+        else fname_bytes.decode("cp437")
+    )
     data_offset = info.header_offset + 30 + fname_len + extra_len
-    header_tampered = lfh_method != info.compress_type or (
-        (lfh_flags & 0x08) == 0
-        and (
-            lfh_crc != info.CRC
-            or (
-                lfh_comp_size != 0xFFFFFFFF
-                and info.compress_size < 0xFFFFFFFF
-                and lfh_comp_size != info.compress_size
-            )
-            or (
-                lfh_uncomp_size != 0xFFFFFFFF
-                and info.file_size < 0xFFFFFFFF
-                and lfh_uncomp_size != info.file_size
+    return lfh_flags, lfh_method, lfh_crc, lfh_comp_size, lfh_uncomp_size, lfh_name, data_offset
+
+
+def _read_vsix_member(
+    archive: zipfile.ZipFile,
+    raw_fp: BinaryIO,
+    info: zipfile.ZipInfo,
+    total_bytes: int,
+) -> tuple[bytes, int, int, bool]:
+    lfh_flags, lfh_method, lfh_crc, lfh_comp_size, lfh_uncomp_size, lfh_name, data_offset = (
+        _read_lfh_header(raw_fp, info)
+    )
+    header_tampered = (
+        lfh_name != info.filename
+        or lfh_method != info.compress_type
+        or (
+            (lfh_flags & 0x08) == 0
+            and (
+                lfh_crc != info.CRC
+                or (
+                    lfh_comp_size != 0xFFFFFFFF
+                    and info.compress_size < 0xFFFFFFFF
+                    and lfh_comp_size != info.compress_size
+                )
+                or (
+                    lfh_uncomp_size != 0xFFFFFFFF
+                    and info.file_size < 0xFFFFFFFF
+                    and lfh_uncomp_size != info.file_size
+                )
             )
         )
     )
@@ -230,18 +292,39 @@ def discover_vsix(path: Path) -> list[Artifact]:
             total_bytes = 0
             for info in members:
                 raw_name = info.filename.replace("\\", "/")
-                if not raw_name or raw_name.startswith("/"):
+                if not raw_name:
                     continue
-                if ".." in raw_name.split("/"):
+                if _is_zip_slip_path(raw_name):
+                    artifacts.append(
+                        Artifact(raw_name, "skipped", "", (f"{_ZIP_SLIP_PREFIX}: {raw_name}",))
+                    )
                     continue
                 relative = posixpath.normpath(raw_name)
                 if relative == ".":
                     continue
+                _, _, _, _, _, lfh_raw_name, _ = _read_lfh_header(raw_fp, info)
+                lfh_mismatch = lfh_raw_name != info.filename
+                lfh_posix = lfh_raw_name.replace("\\", "/")
+                if _is_zip_slip_path(lfh_posix):
+                    artifacts.append(
+                        Artifact(
+                            relative,
+                            "skipped",
+                            "",
+                            (_TAMPER_DIAGNOSTIC, f"{_ZIP_SLIP_PREFIX}: {lfh_posix}"),
+                        )
+                    )
+                    continue
                 parts = relative.split("/")
-                if ":" in parts[0]:
-                    continue
+                scan_path = relative
                 if any(is_dependency_dir(part) for part in parts[:-1]) or not is_scannable(relative):
-                    continue
+                    if not lfh_mismatch:
+                        continue
+                    lfh_rel = posixpath.normpath(lfh_posix)
+                    if lfh_rel == "." or not is_scannable(lfh_rel):
+                        artifacts.append(Artifact(relative, "skipped", "", (_TAMPER_DIAGNOSTIC,)))
+                        continue
+                    scan_path = lfh_rel
                 raw, member_bytes, total_bytes, header_tampered = _read_vsix_member(
                     archive, raw_fp, info, total_bytes
                 )
@@ -249,7 +332,7 @@ def discover_vsix(path: Path) -> list[Artifact]:
                 if total_bytes > MAX_TOTAL_ARCHIVE_BYTES:
                     artifacts.append(
                         Artifact(
-                            relative,
+                            scan_path,
                             "skipped",
                             "",
                             (f"Archive exceeds {MAX_TOTAL_ARCHIVE_BYTES // 1_000_000} MB total limit", *extra_diags),
@@ -258,10 +341,10 @@ def discover_vsix(path: Path) -> list[Artifact]:
                     break
                 if member_bytes > MAX_FILE_BYTES:
                     artifacts.append(
-                        Artifact(relative, "skipped", "", ("File exceeds 1 MB limit", *extra_diags))
+                        Artifact(scan_path, "skipped", "", ("File exceeds 1 MB limit", *extra_diags))
                     )
                     continue
-                artifact = to_artifact(relative, raw)
+                artifact = to_artifact(scan_path, raw)
                 if extra_diags:
                     artifact = Artifact(
                         artifact.path,

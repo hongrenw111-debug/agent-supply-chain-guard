@@ -31,6 +31,7 @@ MODULE_TESTS: dict[str, tuple[str, ...]] = {
         "tests/test_vsix.py",
         "tests/test_robustness.py",
         "tests/test_interrogate_regressions.py",
+        "tests/test_redteam_regressions.py",
     ),
     "src/ascg/reporting.py": (
         "tests/test_sarif.py",
@@ -55,6 +56,7 @@ MODULE_TESTS: dict[str, tuple[str, ...]] = {
         "tests/test_corpus.py",
         "tests/test_interrogate_regressions.py",
         "tests/test_vsix.py",
+        "tests/test_redteam_regressions.py",
     ),
 }
 

@@ -1,0 +1,175 @@
+name: "Agent Supply Chain Guard"
+description: "Static security and permission auditing for AI agent skills, MCP configs, and VS Code extensions with SARIF 2.1.0 output for GitHub Code Scanning."
+author: "hongrenw111-debug"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Target directory or .vsix archive to scan."
+    required: false
+    default: "."
+  sarif-file:
+    description: "Output path for the generated SARIF 2.1.0 report."
+    required: false
+    default: "ascg-results.sarif"
+  fail-on:
+    description: "Minimum severity threshold that causes the action to fail (INFO, LOW, MEDIUM, HIGH, CRITICAL)."
+    required: false
+    default: "CRITICAL"
+  python-version:
+    description: "Python version to install and run ASCG (>=3.11)."
+    required: false
+    default: "3.12"
+  step-summary:
+    description: "Write a Markdown summary table to GITHUB_STEP_SUMMARY (true or false)."
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Upload the SARIF report to GitHub Code Scanning (requires security-events: write)."
+    required: false
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report."
+    value: ${{ steps.scan.outputs.sarif-file }}
+  findings-count:
+    description: "Total number of static findings detected."
+    value: ${{ steps.scan.outputs.findings-count }}
+  exit-code:
+    description: "Exit code returned by ascg scan (0 below threshold, 1 at/above threshold, 2 scan error)."
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Agent Supply Chain Guard
+      id: install
+      shell: bash
+      env:
+        ASCG_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        VENV_DIR="${RUNNER_TEMP}/ascg-venv"
+        python -m venv "$VENV_DIR"
+        if [ -x "$VENV_DIR/Scripts/python.exe" ]; then
+          VENV_PY="$VENV_DIR/Scripts/python.exe"
+          ASCG_BIN="$VENV_DIR/Scripts/ascg.exe"
+        else
+          VENV_PY="$VENV_DIR/bin/python"
+          ASCG_BIN="$VENV_DIR/bin/ascg"
+        fi
+        "$VENV_PY" -m pip install --quiet --disable-pip-version-check "$ASCG_ACTION_PATH"
+        echo "venv-py=$VENV_PY" >> "$GITHUB_OUTPUT"
+        echo "ascg-bin=$ASCG_BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Run ASCG SARIF scan
+      id: scan
+      shell: bash
+      env:
+        ASCG_BIN: ${{ steps.install.outputs.ascg-bin }}
+        VENV_PY: ${{ steps.install.outputs.venv-py }}
+        ASCG_PATH: ${{ inputs.path }}
+        ASCG_SARIF_FILE: ${{ inputs.sarif-file }}
+        ASCG_FAIL_ON: ${{ inputs.fail-on }}
+        ASCG_STEP_SUMMARY: ${{ inputs.step-summary }}
+      run: |
+        set -euo pipefail
+        SARIF_DIR="$(dirname "$ASCG_SARIF_FILE")"
+        if [ -n "$SARIF_DIR" ] && [ "$SARIF_DIR" != "." ]; then
+          mkdir -p "$SARIF_DIR"
+        fi
+        set +e
+        "$ASCG_BIN" scan "$ASCG_PATH" --format sarif --output "$ASCG_SARIF_FILE" --fail-on "$ASCG_FAIL_ON"
+        EXIT_CODE=$?
+        set -e
+
+        "$VENV_PY" - "$ASCG_SARIF_FILE" "$ASCG_PATH" "$ASCG_FAIL_ON" "$EXIT_CODE" "$ASCG_STEP_SUMMARY" <<'PY'
+        import json
+        import os
+        import sys
+        from collections import Counter
+        from pathlib import Path
+
+        sarif_path = Path(sys.argv[1])
+        target_path = sys.argv[2]
+        fail_on = sys.argv[3]
+        exit_code = int(sys.argv[4])
+        write_summary = sys.argv[5].strip().lower() == "true"
+
+        sarif_exists = sarif_path.is_file()
+        scanned_files = 0
+        results = []
+        if sarif_exists:
+            data = json.loads(sarif_path.read_text(encoding="utf-8"))
+            runs = data.get("runs", [])
+            if runs:
+                run0 = runs[0]
+                results = run0.get("results", [])
+                invocations = run0.get("invocations", [])
+                if invocations:
+                    scanned_files = int(invocations[0].get("properties", {}).get("scannedFiles", 0))
+
+        findings_count = len(results)
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with Path(gh_out).open("a", encoding="utf-8") as fh:
+                fh.write(f"sarif-file={sarif_path}\n")
+                fh.write(f"sarif-exists={'true' if sarif_exists else 'false'}\n")
+                fh.write(f"findings-count={findings_count}\n")
+                fh.write(f"exit-code={exit_code}\n")
+
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if write_summary and gh_summary:
+            counts = Counter(
+                str(item.get("properties", {}).get("severity", "INFO"))
+                for item in results
+            )
+            status = "PASS" if exit_code == 0 else ("FAIL" if exit_code == 1 else "ERROR")
+            lines = [
+                "### Agent Supply Chain Guard",
+                "",
+                f"- **Target**: `{target_path}`",
+                f"- **Status**: `{status}` (exit `{exit_code}`, fail-on `{fail_on}`)",
+                f"- **Scanned files**: {scanned_files}",
+                f"- **Findings**: {findings_count}",
+                "",
+                "| Severity | Count |",
+                "|---|---:|",
+            ]
+            for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+                lines.append(f"| {sev} | {counts.get(sev, 0)} |")
+            if results:
+                lines.extend(["", "| Severity | Rule | Location |", "|---|---|---|"])
+                for item in results[:20]:
+                    sev = str(item.get("properties", {}).get("severity", "INFO"))
+                    rule_id = str(item.get("ruleId", "UNKNOWN"))
+                    loc = item.get("locations", [{}])[0].get("physicalLocation", {})
+                    uri = str(loc.get("artifactLocation", {}).get("uri", "unknown"))
+                    line = int(loc.get("region", {}).get("startLine", 1))
+                    lines.append(f"| {sev} | `{rule_id}` | `{uri}:{line}` |")
+                if len(results) > 20:
+                    lines.append(f"\n_Showing first 20 of {len(results)} findings. Inspect the SARIF artifact for full details._")
+            with Path(gh_summary).open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        PY
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && steps.scan.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+
+    - name: Enforce scan threshold
+      shell: bash
+      env:
+        ASCG_EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
+      run: |
+        exit "${ASCG_EXIT_CODE:-2}"

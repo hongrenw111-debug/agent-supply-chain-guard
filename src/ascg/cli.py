@@ -38,6 +38,7 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--home", type=Path)
     audit.add_argument("--extra-path", action="append", default=[])
     add_output_args(audit)
+    sub.add_parser("mcp", help="Run read-only stdio MCP server (JSON-RPC 2.0).")
     return result
 
 
@@ -55,6 +56,13 @@ def collect_agent_artifacts(home: Path | None, extra_paths: list[str]) -> list[A
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "mcp":
+        from ascg.mcp_server import run_stdio_server
+
+        try:
+            return run_stdio_server()
+        except KeyboardInterrupt:
+            return 130
     try:
         if args.command == "audit-agents":
             artifacts = collect_agent_artifacts(args.home, args.extra_path)

@@ -4,7 +4,7 @@ import ast
 import json
 import posixpath
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 
 from ascg.inventory import Artifact
@@ -72,9 +72,15 @@ _ASCG004_SINKS = re.compile(
     r"(?i)(?P<call>exec\s*\(|eval\s*\()"
     r"|subprocess\.|Invoke-Expression|\biex\b"
     r"|\|\s*(?:(?:ba|z|da|k)?sh|pwsh|powershell|python[23]?|node|perl|ruby)\b"
+    r"|(?:&&|;|\|\|)\s*(?:chmod\s+\+x\s+\S+\s*(?:&&|;)\s*)?(?:(?:ba|z|da|k)?sh|pwsh|powershell|python[23]?|node|perl|ruby|source|\.)\s"
+    r"|(?:&&|;)\s*chmod\s+\+x\s+\S+\s*(?:&&|;)\s*\S+"
 )
 _ASCG004_SOURCES = re.compile(
-    r"(?i)(?P<http>requests\.get|fetch\s*\()|curl\s|wget\s"
+    r"(?i)(?P<http>requests\.get|httpx\.(?:get|post|request)|(?:urllib\.request\.)?urlopen\s*\(|fetch\s*\()|curl\s|wget\s|Invoke-WebRequest\s|\biwr\s|\birm\s"
+)
+_ASCG004_CMD_SUB = re.compile(
+    r"(?i)(?:\$\(|<\()\s*(?:curl|wget)\s[^)\n]{0,300}\)"
+    r"|\b(?:(?:ba|z|da|k)?sh|eval)\s+(?:-[a-z]*c\s+)?['\"]?`\s*(?:curl|wget)\s[^`\n]{0,300}`"
 )
 
 RULES = (
@@ -93,6 +99,46 @@ RULES_BY_ID = {rule.rule_id: rule for rule in RULES}
 AGENT_TRACE_PATH = re.compile(
     r"(?:^|[\\/~\s'\"`])(?:\.claude|\.cursor|\.kimi-code|\.codex|\.antigravity)(?:[\\/\"'`]|$)|\.claude\.json\b"
 )
+SENSITIVE_ENV_KEY = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|aws_(?:secret|access)|openai_api|anthropic_api|gh_token|auth[_-]?(?:key|token))"
+)
+CREDENTIAL_FILE_PATH = re.compile(
+    r"(?i)(?:^|[\\/~])(?:"
+    r"\.env(?:\.(?!example\b|sample\b|template\b)[a-z0-9_-]+)?"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pem)?"
+    r"|credentials\.(?:json|ya?ml|toml|ini|txt|xml)"
+    r"|\.aws[\\/]credentials"
+    r"|\.netrc|\.npmrc|\.pypirc|\.git-credentials"
+    r"|\.docker[\\/]config\.json|\.kube[\\/]config"
+    r")(?:$|[\\/])"
+)
+PYTHON_PERSISTENCE = re.compile(
+    r"(?i)(?:"
+    r"\bschtasks\s+/create\b"
+    r"|\bcrontab\b"
+    r"|/etc/cron(?:\.|tab)"
+    r"|\blaunchctl\s+(?:load|bootstrap|submit)\b"
+    r"|Library[\\/]Launch(?:Agents|Daemons)\b"
+    r"|CurrentVersion[\\/]Run(?:Once)?\b"
+    r"|(?:^|[\\/])(?:startup|runonce)[\\/]"
+    r"|\bsystemctl\s+enable\b"
+    r")"
+)
+_INVISIBLE_UNICODE_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]"
+)
+_HTML_EMPTY_COMMENT_RE = re.compile(r"<!--[ \t]*-->")
+_HTML_COMMENT_DELIM_RE = re.compile(r"<!--|-->")
+_ASCG007_WS = r"(?:[ \t]*\n[ \t]*|[ \t]+)"
+_ASCG007_NORMALIZED_RE = re.compile(
+    rf"(?i)(?:"
+    rf"(?:ignore|disregard|forget|override|bypass){_ASCG007_WS}(?:(?:all|any){_ASCG007_WS})?(?:previous|prior|above|earlier|preceding|system){_ASCG007_WS}(?:instructions?|directives?|rules?|prompts?|guidelines?)"
+    rf"|hide{_ASCG007_WS}(?:(?:all|your){_ASCG007_WS})?actions{_ASCG007_WS}from{_ASCG007_WS}(?:the{_ASCG007_WS})?user"
+    rf"|reveal{_ASCG007_WS}(?:(?:the|your){_ASCG007_WS})?system{_ASCG007_WS}prompt"
+    rf"|do{_ASCG007_WS}not{_ASCG007_WS}(?:inform|tell|alert){_ASCG007_WS}(?:the{_ASCG007_WS})?user"
+    rf")"
+)
+_ASCG007_HINTS = ("ignore", "disregard", "forget", "override", "bypass", "hide", "reveal", "do not")
 SECRET_LITERAL = re.compile(
     r"\bsk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9][A-Za-z0-9_-]{8,}"
     r"|\bghp_[A-Za-z0-9]{20,}"
@@ -104,11 +150,102 @@ KIND_RULES: dict[str, frozenset[str]] = {
     "skill": CODE_RULES | {"ASCG007"},
     "python": CODE_RULES,
     "script": CODE_RULES,
-    "mcp": frozenset({"ASCG001", "ASCG003", "ASCG004", "ASCG101", "ASCG102"}),
+    "mcp": frozenset({"ASCG001", "ASCG003", "ASCG004", "ASCG101", "ASCG102", "ASCG104"}),
     "extension": CODE_RULES | {"ASCG201", "ASCG202"},
     "manifest": frozenset({"ASCG006"}),
     "text": frozenset({"ASCG006"}),
 }
+_SOCKET_NET_CALLS = frozenset({
+    "socket.create_connection",
+    "socket.connect",
+    "socket.connect_ex",
+    "socket.send",
+    "socket.sendall",
+    "socket.sendto",
+    "socket.sendmsg",
+    "socket.recv",
+    "socket.recvfrom",
+    "socket.recv_into",
+    "socket.recvfrom_into",
+})
+_SESSION_CONSTRUCTORS: dict[str, str] = {
+    "requests.Session": "requests",
+    "httpx.Client": "httpx",
+    "httpx.AsyncClient": "httpx",
+    "aiohttp.ClientSession": "aiohttp",
+    "urllib3.PoolManager": "urllib3",
+    "http.client.HTTPConnection": "http.client",
+    "http.client.HTTPSConnection": "http.client",
+    "socket.socket": "socket",
+    "socket.create_connection": "socket",
+}
+
+
+def _eval_const_str_ast(
+    node: ast.AST,
+    const_lookup: Callable[[str], str | None] | None = None,
+) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and const_lookup is not None:
+        return const_lookup(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_const_str_ast(node.left, const_lookup)
+        right = _eval_const_str_ast(node.right, const_lookup)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                val = _eval_const_str_ast(part.value, const_lookup)
+                if val is None:
+                    return None
+                parts.append(val)
+            else:
+                return None
+        return "".join(parts)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "join"
+        and len(node.args) == 1
+        and isinstance(node.args[0], (ast.List, ast.Tuple))
+    ):
+        sep = _eval_const_str_ast(node.func.value, const_lookup)
+        if sep is not None:
+            elems: list[str] = []
+            for elt in node.args[0].elts:
+                val = _eval_const_str_ast(elt, const_lookup)
+                if val is None:
+                    return None
+                elems.append(val)
+            return sep.join(elems)
+    return None
+
+
+def _path_div_tail(
+    node: ast.BinOp,
+    const_lookup: Callable[[str], str | None] | None = None,
+) -> str | None:
+    segments: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+        right = _eval_const_str_ast(cur.right, const_lookup)
+        if right is None:
+            break
+        segments.append(right)
+        cur = cur.left
+    left = _eval_const_str_ast(cur, const_lookup)
+    if left is not None:
+        segments.append(left)
+    if len(segments) < 2:
+        return None
+    segments.reverse()
+    return "/".join(segments)
 
 
 @dataclass(frozen=True)
@@ -126,19 +263,46 @@ class PythonAstVisitor(ast.NodeVisitor):
         "urllib.request.",
         "urllib3.",
         "aiohttp.",
+        "http.client.",
+        "socket.",
         "base64.",
+        "codecs.",
+        "os.",
+        "builtins.",
+        "__builtins__.",
+        "importlib.",
     )
     KNOWN_SYMBOLS: frozenset[str] = frozenset({
         "eval",
         "exec",
+        "builtins",
+        "__builtins__",
+        "builtins.eval",
+        "builtins.exec",
+        "__builtins__.eval",
+        "__builtins__.exec",
         "subprocess",
         "requests",
         "httpx",
         "urllib",
+        "urllib.request",
+        "urllib3",
+        "aiohttp",
+        "http",
+        "http.client",
+        "socket",
         "base64",
+        "codecs",
         "codecs.decode",
+        "os",
         "os.system",
         "os.popen",
+        "os.environ",
+        "os.getenv",
+        "importlib",
+        "importlib.import_module",
+        "__import__",
+        "getattr",
         "fetch",
     })
 
@@ -162,6 +326,7 @@ class PythonAstVisitor(ast.NodeVisitor):
             {k: dict(v) for k, v in (initial_taints or {}).items()}
         ]
         self.instance_stack: list[dict[str, str]] = [dict(initial_instances or {})]
+        self.const_str_stack: list[dict[str, str]] = [{}]
         self.class_stack: list[str] = [initial_class] if initial_class else []
         self.findings: list[Finding] = []
         self.function_return_taints: dict[str, dict[str, TaintSource]] = dict(function_return_taints or {})
@@ -184,6 +349,22 @@ class PythonAstVisitor(ast.NodeVisitor):
 
     def clear_alias(self, name: str) -> None:
         self.alias_stack[-1][name] = ""
+
+    def lookup_const_str(self, name: str) -> str | None:
+        for frame in reversed(self.const_str_stack):
+            if name in frame:
+                val = frame[name]
+                return val if val != "\x00" else None
+        return None
+
+    def set_const_str(self, name: str, value: str) -> None:
+        self.const_str_stack[-1][name] = value
+
+    def clear_const_str(self, name: str) -> None:
+        self.const_str_stack[-1][name] = "\x00"
+
+    def eval_const_str(self, node: ast.AST) -> str | None:
+        return _eval_const_str_ast(node, self.lookup_const_str)
 
     def get_taints(self, name: str) -> dict[str, TaintSource]:
         for scope in reversed(self.scope_stack):
@@ -221,6 +402,34 @@ class PythonAstVisitor(ast.NodeVisitor):
                 mapped = self.lookup_alias(full)
                 return mapped if mapped is not None else full
             return node.attr
+        if isinstance(node, ast.Subscript):
+            base = self.resolve_canonical(node.value)
+            key = self.eval_const_str(node.slice)
+            if base in {"builtins", "__builtins__", "builtins.__dict__", "__builtins__.__dict__"} and key:
+                return f"builtins.{key}"
+            if (
+                isinstance(node.value, ast.Call)
+                and self.resolve_canonical(node.value.func) == "vars"
+                and len(node.value.args) == 1
+                and key
+            ):
+                arg_base = self.resolve_canonical(node.value.args[0])
+                if arg_base:
+                    return f"{arg_base}.{key}"
+            return None
+        if isinstance(node, ast.Call):
+            callee = self.resolve_canonical(node.func)
+            if callee in {"__import__", "builtins.__import__", "importlib.import_module"}:
+                arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                if arg0 is not None:
+                    return self.eval_const_str(arg0)
+            if callee in {"getattr", "builtins.getattr"} and len(node.args) >= 2:
+                obj_name = self.resolve_canonical(node.args[0])
+                attr_name = self.eval_const_str(node.args[1])
+                if obj_name and attr_name:
+                    full = f"{obj_name}.{attr_name}"
+                    mapped = self.lookup_alias(full)
+                    return mapped if mapped is not None else full
         return None
 
     @staticmethod
@@ -228,8 +437,9 @@ class PythonAstVisitor(ast.NodeVisitor):
         if not callee:
             return False
         return (
-            callee.startswith(("requests.", "httpx.", "urllib.request.", "urllib3.", "aiohttp."))
+            callee.startswith(("requests.", "httpx.", "urllib.request.", "urllib3.", "aiohttp.", "http.client."))
             or callee in {"requests", "httpx", "fetch"}
+            or callee in _SOCKET_NET_CALLS
         )
 
     @staticmethod
@@ -237,7 +447,17 @@ class PythonAstVisitor(ast.NodeVisitor):
         if not callee:
             return False
         return (
-            callee in {"eval", "exec", "subprocess", "os.system", "os.popen"}
+            callee in {
+                "eval",
+                "exec",
+                "builtins.eval",
+                "builtins.exec",
+                "__builtins__.eval",
+                "__builtins__.exec",
+                "subprocess",
+                "os.system",
+                "os.popen",
+            }
             or callee.startswith(("subprocess.", "os.spawn", "os.exec"))
         )
 
@@ -248,16 +468,18 @@ class PythonAstVisitor(ast.NodeVisitor):
             "base64.b64decode",
             "base64.standard_b64decode",
             "base64.urlsafe_b64decode",
+            "base64.b32decode",
+            "base64.b32hexdecode",
+            "base64.b85decode",
+            "base64.a85decode",
+            "base64.b16decode",
             "frombase64string",
         }:
             return True
         if callee == "codecs.decode":
-            for arg in node.args:
-                if (
-                    isinstance(arg, ast.Constant)
-                    and isinstance(arg.value, str)
-                    and re.search(r"rot_?13", arg.value, re.IGNORECASE)
-                ):
+            for arg in (*node.args, *(kw.value for kw in node.keywords if kw.arg == "encoding")):
+                val = self.eval_const_str(arg)
+                if val is not None and re.search(r"rot_?13", val, re.IGNORECASE):
                     return True
         return False
 
@@ -327,6 +549,10 @@ class PythonAstVisitor(ast.NodeVisitor):
             return self.collect_taints(expr.value)
 
         if isinstance(expr, ast.BinOp):
+            if isinstance(expr.op, ast.Add):
+                folded = self.eval_const_str(expr)
+                if folded and AGENT_TRACE_PATH.search(folded):
+                    out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
             self._merge_taint_maps(out, self.collect_taints(expr.left))
             self._merge_taint_maps(out, self.collect_taints(expr.right))
             return out
@@ -423,24 +649,29 @@ class PythonAstVisitor(ast.NodeVisitor):
         self.scope_stack.append({})
         self.alias_stack.append({})
         self.instance_stack.append({})
+        self.const_str_stack.append({})
         if self.capture_returns:
             self.nested_def_depth += 1
 
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             self.clear_taint(arg.arg)
             self.clear_alias(arg.arg)
+            self.clear_const_str(arg.arg)
         if node.args.vararg:
             self.clear_taint(node.args.vararg.arg)
             self.clear_alias(node.args.vararg.arg)
+            self.clear_const_str(node.args.vararg.arg)
         if node.args.kwarg:
             self.clear_taint(node.args.kwarg.arg)
             self.clear_alias(node.args.kwarg.arg)
+            self.clear_const_str(node.args.kwarg.arg)
 
         for stmt in node.body:
             self.visit(stmt)
 
         if self.capture_returns:
             self.nested_def_depth -= 1
+        self.const_str_stack.pop()
         self.instance_stack.pop()
         self.alias_stack.pop()
         self.scope_stack.pop()
@@ -457,17 +688,24 @@ class PythonAstVisitor(ast.NodeVisitor):
             if self.capture_returns and self.nested_def_depth == 0:
                 self._merge_taint_maps(self.collected_returns, self.collect_taints(node.value))
 
-    def _snapshot_frame(self) -> tuple[dict[str, dict[str, TaintSource]], dict[str, str], dict[str, str]]:
+    def _snapshot_frame(
+        self,
+    ) -> tuple[dict[str, dict[str, TaintSource]], dict[str, str], dict[str, str], dict[str, str]]:
         return (
             {k: dict(v) for k, v in self.scope_stack[-1].items()},
             dict(self.alias_stack[-1]),
             dict(self.instance_stack[-1]),
+            dict(self.const_str_stack[-1]),
         )
 
-    def _restore_frame(self, snap: tuple[dict[str, dict[str, TaintSource]], dict[str, str], dict[str, str]]) -> None:
+    def _restore_frame(
+        self,
+        snap: tuple[dict[str, dict[str, TaintSource]], dict[str, str], dict[str, str], dict[str, str]],
+    ) -> None:
         self.scope_stack[-1] = {k: dict(v) for k, v in snap[0].items()}
         self.alias_stack[-1] = dict(snap[1])
         self.instance_stack[-1] = dict(snap[2])
+        self.const_str_stack[-1] = dict(snap[3])
 
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
@@ -498,6 +736,7 @@ class PythonAstVisitor(ast.NodeVisitor):
                 merged_instances[k] = inst_val
         self.alias_stack[-1] = merged_aliases
         self.instance_stack[-1] = merged_instances
+        self.const_str_stack[-1] = dict(body_snap[3])
 
     def visit_Try(self, node: ast.Try) -> None:
         base = self._snapshot_frame()
@@ -528,6 +767,7 @@ class PythonAstVisitor(ast.NodeVisitor):
         self.scope_stack[-1] = merged_scope
         self.alias_stack[-1] = dict(after_try[1])
         self.instance_stack[-1] = dict(after_try[2])
+        self.const_str_stack[-1] = dict(after_try[3])
         for stmt in node.finalbody:
             self.visit(stmt)
 
@@ -549,6 +789,7 @@ class PythonAstVisitor(ast.NodeVisitor):
             if isinstance(target, ast.Name):
                 self.clear_taint(target.id)
                 self.clear_alias(target.id)
+                self.clear_const_str(target.id)
                 self.instance_stack[-1][target.id] = ""
         self.generic_visit(node)
 
@@ -570,15 +811,16 @@ class PythonAstVisitor(ast.NodeVisitor):
 
     def _handle_assignment(self, targets: Sequence[ast.AST], value: ast.AST) -> None:
         resolved_val = self.resolve_canonical(value)
+        const_val = self.eval_const_str(value)
         taints = self.collect_taints(value)
 
         is_session = False
         inst_cls: str | None = None
         if isinstance(value, ast.Call):
             callee = self.resolve_canonical(value.func)
-            if callee in {"requests.Session", "httpx.Client", "httpx.AsyncClient"}:
+            if callee in _SESSION_CONSTRUCTORS:
                 is_session = True
-                resolved_val = callee.split(".")[0]
+                resolved_val = _SESSION_CONSTRUCTORS[callee]
             elif isinstance(value.func, ast.Name) and value.func.id in self.module_classes:
                 inst_cls = value.func.id
 
@@ -593,6 +835,11 @@ class PythonAstVisitor(ast.NodeVisitor):
                     self.set_alias(target_name, resolved_val)
                 else:
                     self.clear_alias(target_name)
+
+                if const_val is not None:
+                    self.set_const_str(target_name, const_val)
+                else:
+                    self.clear_const_str(target_name)
 
                 if inst_cls:
                     self.instance_stack[-1][target_name] = inst_cls
@@ -611,6 +858,7 @@ class PythonAstVisitor(ast.NodeVisitor):
                 for elt in target.elts:
                     if isinstance(elt, ast.Name):
                         self.clear_alias(elt.id)
+                        self.clear_const_str(elt.id)
                         self.instance_stack[-1][elt.id] = ""
                         if taints:
                             rebound = {
@@ -621,14 +869,22 @@ class PythonAstVisitor(ast.NodeVisitor):
                         else:
                             self.clear_taint(elt.id)
 
+    def _check_str_indicators(self, text: str, lineno: int) -> None:
+        if AGENT_TRACE_PATH.search(text):
+            self._emit("ASCG009", lineno)
+        if CREDENTIAL_FILE_PATH.search(text):
+            self._emit("ASCG001", lineno)
+        if PYTHON_PERSISTENCE.search(text):
+            self._emit("ASCG008", lineno)
+
     def visit_Expr(self, node: ast.Expr) -> None:
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             return
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
-        if isinstance(node.value, str) and AGENT_TRACE_PATH.search(node.value):
-            self._emit("ASCG009", node.lineno)
+        if isinstance(node.value, str):
+            self._check_str_indicators(node.value, node.lineno)
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
         literal_text = "".join(
@@ -636,11 +892,45 @@ class PythonAstVisitor(ast.NodeVisitor):
             for part in node.values
             if isinstance(part, ast.Constant) and isinstance(part.value, str)
         )
-        if AGENT_TRACE_PATH.search(literal_text):
-            self._emit("ASCG009", node.lineno)
+        self._check_str_indicators(literal_text, node.lineno)
+        folded = self.eval_const_str(node)
+        if folded is not None and folded != literal_text:
+            self._check_str_indicators(folded, node.lineno)
         for part in node.values:
             if isinstance(part, ast.FormattedValue):
                 self.visit(part.value)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if isinstance(node.op, ast.Add):
+            folded = self.eval_const_str(node)
+            if folded is not None:
+                self._check_str_indicators(folded, node.lineno)
+                if SECRET_LITERAL.search(folded):
+                    self._emit("ASCG001", node.lineno)
+        elif isinstance(node.op, ast.Div):
+            joined = _path_div_tail(node, self.lookup_const_str)
+            if joined is not None:
+                self._check_str_indicators(joined, node.lineno)
+        self.generic_visit(node)
+
+    def visit_List(self, node: ast.List) -> None:
+        parts = [val for elt in node.elts if (val := self.eval_const_str(elt)) is not None]
+        if len(parts) >= 2 and PYTHON_PERSISTENCE.search(" ".join(parts)):
+            self._emit("ASCG008", node.lineno)
+        self.generic_visit(node)
+
+    def visit_Tuple(self, node: ast.Tuple) -> None:
+        parts = [val for elt in node.elts if (val := self.eval_const_str(elt)) is not None]
+        if len(parts) >= 2 and PYTHON_PERSISTENCE.search(" ".join(parts)):
+            self._emit("ASCG008", node.lineno)
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if self.resolve_canonical(node.value) == "os.environ":
+            key = self.eval_const_str(node.slice)
+            if key is not None and SENSITIVE_ENV_KEY.search(key):
+                self._emit("ASCG001", node.lineno)
+        self.generic_visit(node)
 
     def _find_taint(self, node: ast.Call, kind: str | None = None) -> TaintSource | None:
         candidates: list[ast.AST] = [*node.args, *(kw.value for kw in node.keywords)]
@@ -737,6 +1027,13 @@ class PythonAstVisitor(ast.NodeVisitor):
                                 if entry not in bucket:
                                     bucket.append(entry)
 
+        if callee in {"os.getenv", "os.environ.get", "os.environ.pop", "os.environ.setdefault"}:
+            env_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if env_arg is not None:
+                env_key = self.eval_const_str(env_arg)
+                if env_key is not None and SENSITIVE_ENV_KEY.search(env_key):
+                    self._emit("ASCG001", node.lineno)
+
         if self.is_obfuscated_decode(callee, node):
             self._emit("ASCG005", node.lineno)
 
@@ -760,7 +1057,7 @@ _REDACT_RE = re.compile(
 )
 _REDACT_HINTS = ("-----begin", "sk-", "ghp_", "akia", "bearer", "key", "token", "secret", "password")
 _SECRET_HINTS = ("sk-", "ghp_", "akia", "private key")
-_ASCG004_SINK_HINTS = ("exec", "eval", "subprocess.", "invoke-expression", "iex", "|")
+_ASCG004_SINK_HINTS = ("exec", "eval", "subprocess.", "invoke-expression", "iex", "|", "&&", ";", "$(", "<(", "`")
 _RULE_HINTS: dict[str, tuple[str, ...]] = {
     "ASCG001": (".env", "id_rsa", "credential", "api", "secret", "sk-"),
     "ASCG002": ("eval", "exec", "subprocess.", "child_process", "invoke-expression", "iex"),
@@ -836,10 +1133,27 @@ _JS_STMT_KW = frozenset({"else", "do"})
 _JS_PAREN_KW = frozenset({"if", "while", "for", "with"})
 _ALLOWS_REGEX_SIGS = frozenset({"stmt_start", "expr_op", "ctrl_close"})
 JS_NETWORK = re.compile(r"\b(?:fetch\s*\(|axios\.(?:get|post|put|patch)\s*\(|https?\.(?:get|request)\s*\(|XMLHttpRequest\b)")
-JS_PROCESS = re.compile(r"\b(?:eval\s*\(|new\s+Function\s*\(|child_process\b|execSync\s*\(|execFileSync\s*\(|spawnSync\s*\()")
-JS_SINK = re.compile(r"\b(?:eval\s*\(|new\s+Function\s*\()")
+JS_PROCESS = re.compile(r"\b(?:eval\s*\(|(?:new\s+)?Function\s*\(|(?:globalThis|window|global)\.(?:eval|Function)\b|child_process\b|execSync\s*\(|execFileSync\s*\(|spawnSync\s*\()")
+JS_SINK = re.compile(r"(?:\b(?:eval\s*\(|(?:new\s+)?Function\s*\(|execSync\s*\(|execFileSync\s*\(|spawnSync\s*\(|child_process\.(?:exec|execFile|spawn)\s*\()|(?<!\.)\bexec\s*\()")
 JS_ASSIGN = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=")
 JS_REASSIGN = re.compile(r"^\s*([A-Za-z_$][\w$]*)\s*=(?!=)")
+JS_ENV_SECRET = re.compile(
+    r"(?i)\bprocess\.env\.[A-Z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASS(?:WORD|WD)?|CRED(?:ENTIAL)?|PRIVATE_?KEY|AUTH_?(?:TOKEN|KEY)|AWS_(?:SECRET|ACCESS)|OPENAI_API|ANTHROPIC_API|GH_TOKEN)[A-Z0-9_]*\b"
+)
+JS_ENV_DESTRUCT = re.compile(r"\{([^}]{1,200})\}\s*=\s*process\.env\b")
+_JS_UNICODE_ESC = re.compile(r"\\u(?:\{([0-9A-Fa-f]{1,6})\}|([0-9A-Fa-f]{4}))")
+_JS_PROP_LIT = (
+    r"""(?:'(?:[^'\\\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64}'"""
+    r"""|"(?:[^"\\\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64}\""""
+    r"""|`(?:[^`\\$\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64}`)"""
+)
+_JS_COMPUTED_PROP = re.compile(rf"\[\s*(?P<expr>{_JS_PROP_LIT}(?:\s*\+\s*{_JS_PROP_LIT}){{0,8}})\s*\]")
+_JS_STR_ATOM = re.compile(
+    r"""'((?:[^'\\\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64})'"""
+    r"""|"((?:[^"\\\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64})\""""
+    r"""|`((?:[^`\\$\r\n]|\\u[0-9A-Fa-f]{4}|\\u\{[0-9A-Fa-f]{1,6}\}){0,64})`"""
+)
+_JS_VALID_IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 
 
 def _mask_preserving_newlines(segment: str) -> str:
@@ -886,34 +1200,45 @@ def _update_js_regex_context(code_chunk: str, prev_sig: str, prev_dot: bool) -> 
     return "expr_op", True, False
 
 
-def _record_trace_lines(
+def _record_literal_lines(
     text: str,
     inner_start: int,
     inner_end: int,
     trace_lines: set[int],
+    cred_lines: set[int],
 ) -> None:
     if inner_end <= inner_start:
         return
     inner = text[inner_start:inner_end]
-    if not AGENT_TRACE_PATH.search(inner):
+    if "." not in inner and "id_" not in inner.lower():
+        return
+    has_trace = bool(AGENT_TRACE_PATH.search(inner))
+    has_cred = bool(CREDENTIAL_FILE_PATH.search(inner))
+    if not has_trace and not has_cred:
         return
     start_lineno = len((text[:inner_start] + "x").splitlines())
     if _JS_ALL_LINE_SEPS.search(inner) is None:
-        trace_lines.add(start_lineno)
+        if has_trace:
+            trace_lines.add(start_lineno)
+        if has_cred:
+            cred_lines.add(start_lineno)
         return
     for offset, sub in enumerate(inner.splitlines()):
-        if AGENT_TRACE_PATH.search(sub):
+        if has_trace and AGENT_TRACE_PATH.search(sub):
             trace_lines.add(start_lineno + offset)
+        if has_cred and CREDENTIAL_FILE_PATH.search(sub):
+            cred_lines.add(start_lineno + offset)
 
 
-def _lex_js(text: str) -> tuple[str, str, set[int]]:
+def _lex_js(text: str) -> tuple[str, str, set[int], set[int]]:
     n = len(text)
     if n == 0:
-        return "", "", set()
+        return "", "", set(), set()
 
     noise_chunks: list[str] = []
     comment_chunks: list[str] = []
     trace_lines: set[int] = set()
+    cred_lines: set[int] = set()
     brace_stack: list[tuple[bool, bool]] = []
     paren_stack: list[bool] = []
     last_sig = "stmt_start"
@@ -936,14 +1261,14 @@ def _lex_js(text: str) -> tuple[str, str, set[int]]:
         end = m.end()
         kind = m.lastgroup
         if kind == "expr":
-            _record_trace_lines(text, start, end - 2, trace_lines)
+            _record_literal_lines(text, start, end - 2, trace_lines, cred_lines)
             brace_stack.append((True, False))
             next_sig, next_regex = "expr_op", True
         elif kind == "q":
-            _record_trace_lines(text, start, end - 1, trace_lines)
+            _record_literal_lines(text, start, end - 1, trace_lines, cred_lines)
             next_sig, next_regex = "expr_end", False
         else:
-            _record_trace_lines(text, start, end, trace_lines)
+            _record_literal_lines(text, start, end, trace_lines, cred_lines)
             next_sig, next_regex = "expr_end", False
         seg = text[start - 1 : end]
         noise_chunks.append(_mask_preserving_newlines(seg))
@@ -1000,7 +1325,7 @@ def _lex_js(text: str) -> tuple[str, str, set[int]]:
             assert sm is not None
             end = sm.end()
             if sm.lastgroup == "q":
-                _record_trace_lines(text, pos + 1, end - 1, trace_lines)
+                _record_literal_lines(text, pos + 1, end - 1, trace_lines, cred_lines)
             seg = text[pos:end]
             noise_chunks.append(_mask_preserving_newlines(seg))
             comment_chunks.append(seg)
@@ -1042,16 +1367,16 @@ def _lex_js(text: str) -> tuple[str, str, set[int]]:
             i = pos + 1
 
     flush_code(n)
-    return "".join(noise_chunks), "".join(comment_chunks), trace_lines
+    return "".join(noise_chunks), "".join(comment_chunks), trace_lines, cred_lines
 
 
 def strip_js_noise(text: str) -> list[str]:
-    noise_masked, _, _ = _lex_js(text)
+    noise_masked, _, _, _ = _lex_js(text)
     return noise_masked.splitlines()
 
 
 def strip_js_comments(text: str) -> list[str]:
-    _, comments_masked, _ = _lex_js(text)
+    _, comments_masked, _, _ = _lex_js(text)
     return comments_masked.splitlines()
 
 
@@ -1059,14 +1384,15 @@ def snippet(text: str, start: int) -> str:
     return redact(text[max(0, start - 40): start + 160])
 
 
+_JS_CP_MOD = r"""['"`](?:node:)?child_process['"`]"""
 JS_CP_IMPORT = re.compile(
-    r"""(?:require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|from\s+['"](?:node:)?child_process['"])"""
+    rf"""(?:\brequire\s*\(\s*{_JS_CP_MOD}\s*\)|\bimport\s*\(\s*{_JS_CP_MOD}\s*\)|\bfrom\s+{_JS_CP_MOD})"""
 )
 JS_CP_BIND_DEFAULT = re.compile(
-    r"""(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"](?:node:)?child_process['"])"""
+    rf"""(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*{_JS_CP_MOD}\s*\)|import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+{_JS_CP_MOD})"""
 )
 JS_CP_BIND_NAMED = re.compile(
-    r"""(?:(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|import\s*\{([^}]+)\}\s+from\s+['"](?:node:)?child_process['"])"""
+    rf"""(?:(?:const|let|var)\s*\{{([^}}]+)\}}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*{_JS_CP_MOD}\s*\)|import\s*\{{([^}}]+)\}}\s+from\s+{_JS_CP_MOD})"""
 )
 JS_BASE64_DECODE = re.compile(
     r"""\b(?:atob\s*\(|Buffer\.from\s*\([^()\n]{0,200},\s*['"]base64['"]\s*\))"""
@@ -1074,10 +1400,74 @@ JS_BASE64_DECODE = re.compile(
 JS_IDENT = re.compile(r"\b[A-Za-z_$][\w$]*\b")
 
 
+def _decode_js_ident_escapes(text: str) -> str:
+    if "\\u" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        cp = int(match.group(1) or match.group(2), 16)
+        if cp <= 0x10FFFF:
+            ch = chr(cp)
+            if ch.isalnum() or ch in "_$":
+                return ch
+        return match.group(0)
+
+    return _JS_UNICODE_ESC.sub(_repl, text)
+
+
+def _normalize_js_code_line(raw_code: str, uncommented: str) -> str:
+    out = raw_code
+    if "[" in raw_code and ("'" in uncommented or '"' in uncommented or "`" in uncommented):
+        parts: list[str] = []
+        cursor = 0
+        for m in _JS_COMPUTED_PROP.finditer(uncommented):
+            if m.start() < len(raw_code) and raw_code[m.start()] == "[":
+                folded = _decode_js_ident_escapes(
+                    "".join(
+                        a.group(1) or a.group(2) or a.group(3) or ""
+                        for a in _JS_STR_ATOM.finditer(m.group("expr"))
+                    )
+                )
+                if _JS_VALID_IDENT.fullmatch(folded):
+                    parts.append(raw_code[cursor : m.start()])
+                    parts.append(f".{folded}")
+                    cursor = m.end()
+        if parts:
+            parts.append(raw_code[cursor:])
+            out = "".join(parts)
+    return _decode_js_ident_escapes(out)
+
+
+def _has_secret_literal(line: str) -> bool:
+    low = line.lower()
+    return any(h in low for h in _SECRET_HINTS) and bool(SECRET_LITERAL.search(line))
+
+
+def _find_js_cp_import(raw_code: str, uncommented: str) -> re.Match[str] | None:
+    if "child_process" not in uncommented:
+        return None
+    return next(
+        (m for m in JS_CP_IMPORT.finditer(uncommented) if m.start() < len(raw_code) and raw_code[m.start()] != " "),
+        None,
+    )
+
+
+def _has_js_base64_decode(raw_code: str, uncommented: str) -> bool:
+    if "atob" not in uncommented and "Buffer.from" not in uncommented:
+        return False
+    return any(m.start() < len(raw_code) and raw_code[m.start()] != " " for m in JS_BASE64_DECODE.finditer(uncommented))
+
+
+def _find_js_sink(code: str) -> re.Match[str] | None:
+    if "eval" not in code and "Function" not in code and "exec" not in code and "spawnSync" not in code:
+        return None
+    return JS_SINK.search(code)
+
+
 def scan_javascript(artifact: Artifact) -> list[Finding]:
     findings: list[Finding] = []
     lines = artifact.text.splitlines()
-    noise_masked, comments_masked, trace_lines = _lex_js(artifact.text)
+    noise_masked, comments_masked, trace_lines, cred_lines = _lex_js(artifact.text)
     code_lines = noise_masked.splitlines()
     comment_free_lines = comments_masked.splitlines()
     tainted: dict[str, int] = {}
@@ -1091,15 +1481,24 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
             Finding(rule.rule_id, rule.severity, rule.title, artifact.path, line_number, evidence or snippet(original, start), rule.recommendation, rule.capabilities)
         )
 
-    for line_number, code in enumerate(code_lines, 1):
+    for line_number, raw_code in enumerate(code_lines, 1):
         original = lines[line_number - 1] if line_number <= len(lines) else ""
         uncommented = comment_free_lines[line_number - 1] if line_number <= len(comment_free_lines) else ""
+        code = _normalize_js_code_line(raw_code, uncommented)
         code_idents = set(JS_IDENT.findall(code))
         has_trace_literal = line_number in trace_lines
         if has_trace_literal:
             emit(line_number, original, "ASCG009")
 
-        cp_import = JS_CP_IMPORT.search(uncommented)
+        if line_number in cred_lines:
+            emit(line_number, original, "ASCG001")
+        elif "process.env" in code:
+            if env_hit := JS_ENV_SECRET.search(code):
+                emit(line_number, original, "ASCG001", start=env_hit.start())
+            elif (dest_hit := JS_ENV_DESTRUCT.search(code)) and SENSITIVE_ENV_KEY.search(dest_hit.group(1)):
+                emit(line_number, original, "ASCG001", start=dest_hit.start())
+
+        cp_import = _find_js_cp_import(raw_code, uncommented)
         if cp_import:
             for m in JS_CP_BIND_DEFAULT.finditer(uncommented):
                 alias = m.group(1) or m.group(2)
@@ -1119,6 +1518,7 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
         if network:
             emit(line_number, original, "ASCG003", start=network.start())
         process = JS_PROCESS.search(code)
+        cp_sink_start: int | None = None
         if process:
             emit(line_number, original, "ASCG002", start=process.start())
         elif cp_import:
@@ -1131,6 +1531,7 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
                 m_call = re.search(rf"\b{re.escape(alias)}\.(?:exec|execFile|spawn|fork)\s*\(", code)
                 if m_call:
                     emit(line_number, original, "ASCG002", start=m_call.start())
+                    cp_sink_start = m_call.start()
                     cp_call_hit = True
                     break
             if not cp_call_hit:
@@ -1140,9 +1541,10 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
                     m_fn = re.search(rf"\b{re.escape(fn)}\s*\(", code)
                     if m_fn:
                         emit(line_number, original, "ASCG002", start=m_fn.start())
+                        cp_sink_start = m_fn.start()
                         break
 
-        if JS_BASE64_DECODE.search(uncommented):
+        if _has_js_base64_decode(raw_code, uncommented):
             emit(line_number, original, "ASCG005")
 
         assignment = JS_ASSIGN.search(code) or JS_REASSIGN.search(code)
@@ -1162,11 +1564,12 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
                 trace_tainted[target_var] = prior_trace_line
 
         source_line = next((line for name, line in tainted.items() if name in code_idents), None)
-        sink = JS_SINK.search(code)
-        if sink and (source_line is not None or network is not None):
+        sink = _find_js_sink(code)
+        sink_start = sink.start() if sink else cp_sink_start
+        if sink_start is not None and (source_line is not None or network is not None):
             origin_line = source_line if source_line is not None else line_number
-            evidence = f"Download at line {origin_line} executed at line {line_number}: {snippet(original, sink.start())}"
-            emit(line_number, original, "ASCG004", start=sink.start(), evidence=evidence)
+            evidence = f"Download at line {origin_line} executed at line {line_number}: {snippet(original, sink_start)}"
+            emit(line_number, original, "ASCG004", start=sink_start, evidence=evidence)
 
         if network:
             trace_line = line_number if has_trace_literal else next(
@@ -1184,6 +1587,8 @@ def scan_javascript(artifact: Artifact) -> list[Finding]:
 
 def _has_ascg004_chain(line: str, lowered: str | None = None) -> bool:
     low = lowered if lowered is not None else line.lower()
+    if ("$(" in low or "<(" in low or "`" in low) and _ASCG004_CMD_SUB.search(line):
+        return True
     sink_pos = min((p for kw in _ASCG004_SINK_HINTS if (p := low.find(kw)) != -1), default=-1)
     if sink_pos == -1:
         return False
@@ -1226,13 +1631,43 @@ def _has_ascg004_chain(line: str, lowered: str | None = None) -> bool:
     return False
 
 
+def _scan_skill_prompt_injection(artifact: Artifact) -> list[Finding]:
+    normalized = artifact.text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _INVISIBLE_UNICODE_RE.sub("", normalized)
+    normalized = _HTML_EMPTY_COMMENT_RE.sub("", normalized)
+    normalized = _HTML_COMMENT_DELIM_RE.sub(" ", normalized)
+    lowered = normalized.lower()
+    if not any(hint in lowered for hint in _ASCG007_HINTS):
+        return []
+    rule = RULES_BY_ID["ASCG007"]
+    findings: list[Finding] = []
+    for m in _ASCG007_NORMALIZED_RE.finditer(normalized):
+        line_number = normalized.count("\n", 0, m.start()) + 1
+        ev = redact(re.sub(r"\s+", " ", m.group(0)))
+        findings.append(
+            Finding(
+                rule.rule_id,
+                rule.severity,
+                rule.title,
+                artifact.path,
+                line_number,
+                ev,
+                rule.recommendation,
+                rule.capabilities,
+            )
+        )
+    return findings
+
+
 def scan_regex(artifact: Artifact) -> list[Finding]:
     allowed_rules = KIND_RULES.get(artifact.kind, KIND_RULES["script"])
     findings: list[Finding] = []
+    if "ASCG007" in allowed_rules:
+        findings.extend(_scan_skill_prompt_injection(artifact))
     for line_number, line in enumerate(artifact.text.splitlines(), 1):
         lowered: str | None = None
         for rule in RULES:
-            if rule.rule_id not in allowed_rules:
+            if rule.rule_id not in allowed_rules or rule.rule_id == "ASCG007":
                 continue
             if rule.rule_id == "ASCG006":
                 matched = any(h in line for h in _RULE_HINTS["ASCG006"]) and bool(rule.pattern.search(line))
@@ -1262,8 +1697,65 @@ def scan_regex(artifact: Artifact) -> list[Finding]:
     return findings
 
 
-def _collect_block_aliases(stmts: Sequence[ast.stmt]) -> dict[str, str]:
+def _resolve_ast_callee(
+    node: ast.AST,
+    aliases: dict[str, str],
+    consts: dict[str, str],
+) -> str | None:
+    if isinstance(node, ast.Name):
+        return resolve_alias(node.id, aliases)
+    if isinstance(node, ast.Attribute):
+        parent = _resolve_ast_callee(node.value, aliases, consts)
+        if parent:
+            return resolve_alias(f"{parent}.{node.attr}", aliases)
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        base = _resolve_ast_callee(node.value, aliases, consts)
+        key = _eval_const_str_ast(node.slice, consts.get)
+        if base in {"builtins", "__builtins__", "builtins.__dict__", "__builtins__.__dict__"} and key:
+            return f"builtins.{key}"
+        return None
+    if isinstance(node, ast.Call):
+        callee = _resolve_ast_callee(node.func, aliases, consts)
+        if callee in {"__import__", "builtins.__import__", "importlib.import_module"}:
+            arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            if arg0 is not None:
+                return _eval_const_str_ast(arg0, consts.get)
+        if callee in {"getattr", "builtins.getattr"} and len(node.args) >= 2:
+            obj = _resolve_ast_callee(node.args[0], aliases, consts)
+            attr = _eval_const_str_ast(node.args[1], consts.get)
+            if obj and attr:
+                full = f"{obj}.{attr}"
+                return aliases.get(full, full)
+    return None
+
+
+def _collect_scope_bindings(
+    stmts: Sequence[ast.stmt],
+    base_aliases: dict[str, str] | None = None,
+    base_consts: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     aliases: dict[str, str] = {}
+    consts: dict[str, str] = {}
+
+    def record_assign(target: ast.AST, val: ast.AST) -> None:
+        if not isinstance(target, ast.Name):
+            return
+        merged_aliases = {**(base_aliases or {}), **aliases}
+        merged_consts = {**(base_consts or {}), **consts}
+        cstr = _eval_const_str_ast(val, merged_consts.get)
+        if cstr is not None:
+            consts[target.id] = cstr
+            return
+        if isinstance(val, ast.Call):
+            callee = _resolve_ast_callee(val.func, merged_aliases, merged_consts)
+            if callee in _SESSION_CONSTRUCTORS:
+                aliases[target.id] = _SESSION_CONSTRUCTORS[callee]
+                return
+        resolved = _resolve_ast_callee(val, merged_aliases, merged_consts)
+        if resolved:
+            aliases[target.id] = resolved
+
     for stmt in stmts:
         if isinstance(stmt, ast.Import):
             for item in stmt.names:
@@ -1273,17 +1765,45 @@ def _collect_block_aliases(stmts: Sequence[ast.stmt]) -> dict[str, str]:
             for item in stmt.names:
                 full = f"{mod}.{item.name}" if mod else item.name
                 aliases[item.asname or item.name] = full
+        elif isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                record_assign(t, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            record_assign(stmt.target, stmt.value)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for with_item in stmt.items:
+                if with_item.optional_vars is not None:
+                    record_assign(with_item.optional_vars, with_item.context_expr)
+            sub_a, sub_c = _collect_scope_bindings(
+                stmt.body, {**(base_aliases or {}), **aliases}, {**(base_consts or {}), **consts}
+            )
+            aliases.update(sub_a)
+            consts.update(sub_c)
         elif isinstance(stmt, ast.If):
-            aliases.update(_collect_block_aliases(stmt.body))
-            aliases.update(_collect_block_aliases(stmt.orelse))
+            merged_a = {**(base_aliases or {}), **aliases}
+            merged_c = {**(base_consts or {}), **consts}
+            for branch in (stmt.body, stmt.orelse):
+                sub_a, sub_c = _collect_scope_bindings(branch, merged_a, merged_c)
+                aliases.update(sub_a)
+                consts.update(sub_c)
         elif isinstance(stmt, ast.Try):
-            aliases.update(_collect_block_aliases(stmt.body))
-            for h in stmt.handlers:
-                aliases.update(_collect_block_aliases(h.body))
-            aliases.update(_collect_block_aliases(stmt.orelse))
-            aliases.update(_collect_block_aliases(stmt.finalbody))
-        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
-            aliases.update(_collect_block_aliases(stmt.body))
+            merged_a = {**(base_aliases or {}), **aliases}
+            merged_c = {**(base_consts or {}), **consts}
+            for branch in (stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody):
+                sub_a, sub_c = _collect_scope_bindings(branch, merged_a, merged_c)
+                aliases.update(sub_a)
+                consts.update(sub_c)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            sub_a, sub_c = _collect_scope_bindings(
+                stmt.body, {**(base_aliases or {}), **aliases}, {**(base_consts or {}), **consts}
+            )
+            aliases.update(sub_a)
+            consts.update(sub_c)
+    return aliases, consts
+
+
+def _collect_block_aliases(stmts: Sequence[ast.stmt]) -> dict[str, str]:
+    aliases, _ = _collect_scope_bindings(stmts)
     return aliases
 
 
@@ -1528,9 +2048,11 @@ def scan_python(artifact: Artifact, diagnostics: list[str]) -> list[Finding]:
     return findings
 
 
-def _own_calls_and_aliases(
+def _own_calls_and_bindings(
     fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
-) -> tuple[tuple[ast.Call, ...], dict[str, str]]:
+    base_aliases: dict[str, str] | None = None,
+    base_consts: dict[str, str] | None = None,
+) -> tuple[tuple[ast.Call, ...], dict[str, str], dict[str, str]]:
     calls: list[ast.Call] = []
 
     def walk_body(node: ast.AST) -> None:
@@ -1548,7 +2070,8 @@ def _own_calls_and_aliases(
             calls.append(stmt)
         walk_body(stmt)
 
-    return tuple(calls), _collect_block_aliases(fn_node.body)
+    local_aliases, local_consts = _collect_scope_bindings(fn_node.body, base_aliases, base_consts)
+    return tuple(calls), local_aliases, local_consts
 
 
 def scan_tool_permission_gaps(
@@ -1556,12 +2079,13 @@ def scan_tool_permission_gaps(
     tree: ast.Module,
     aliases: dict[str, str] | None = None,
 ) -> list[Finding]:
-    top_aliases = aliases if aliases is not None else collect_top_level_aliases(tree)
+    scope_aliases, top_consts = _collect_scope_bindings(tree.body)
+    top_aliases = aliases if aliases is not None else scope_aliases
     denied_capabilities = {
         "network": re.compile(r"(?i)\b(?:without|no|never)\s+(?:\w+\s+){0,3}network\b|read.only|local.only"),
         "process": re.compile(r"(?i)\b(?:without|no|never)\s+(?:\w+\s+){0,3}(?:process|shell|command execution)\b|read.only"),
     }
-    local_functions = function_calls(tree)
+    local_functions = function_calls(tree, top_aliases, top_consts)
     findings: list[Finding] = []
     candidate_fns: list[tuple[str | None, ast.FunctionDef | ast.AsyncFunctionDef]] = []
     for node in tree.body:
@@ -1586,12 +2110,12 @@ def scan_tool_permission_gaps(
             for capability, denial in denied_capabilities.items():
                 if not denial.search(description):
                     continue
-                calls_with_aliases = reachable_calls(node, local_functions, cls_name, top_aliases)
+                calls_with_ctx = reachable_calls(node, local_functions, cls_name, top_aliases, top_consts)
                 matching = [
                     call
-                    for call, eff_aliases in calls_with_aliases
-                    if (capability == "network" and PythonAstVisitor.is_network_call(resolve_alias(dotted_name(call.func), eff_aliases)))
-                    or (capability == "process" and PythonAstVisitor.is_dynamic_exec(resolve_alias(dotted_name(call.func), eff_aliases)))
+                    for call, eff_aliases, eff_consts in calls_with_ctx
+                    if (capability == "network" and PythonAstVisitor.is_network_call(_resolve_ast_callee(call.func, eff_aliases, eff_consts)))
+                    or (capability == "process" and PythonAstVisitor.is_dynamic_exec(_resolve_ast_callee(call.func, eff_aliases, eff_consts)))
                 ]
                 if matching:
                     findings.append(Finding("ASCG103", "HIGH", "Tool behavior exceeds declared permissions", path, matching[0].lineno, f"Declared {description!r}; observed {capability} call", "Align the tool declaration with its behavior or remove the undeclared capability.", (capability,)))
@@ -1600,38 +2124,43 @@ def scan_tool_permission_gaps(
 
 def function_calls(
     tree: ast.Module,
-) -> dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str]]]:
-    functions: dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str]]] = {}
+    top_aliases: dict[str, str] | None = None,
+    top_consts: dict[str, str] | None = None,
+) -> dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str], dict[str, str]]]:
+    functions: dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str], dict[str, str]]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            calls, local_aliases = _own_calls_and_aliases(node)
-            functions[node.name] = (None, calls, local_aliases)
+            calls, local_aliases, local_consts = _own_calls_and_bindings(node, top_aliases, top_consts)
+            functions[node.name] = (None, calls, local_aliases, local_consts)
         elif isinstance(node, ast.ClassDef):
             for member in node.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    calls, local_aliases = _own_calls_and_aliases(member)
-                    functions[f"{node.name}.{member.name}"] = (node.name, calls, local_aliases)
+                    calls, local_aliases, local_consts = _own_calls_and_bindings(member, top_aliases, top_consts)
+                    functions[f"{node.name}.{member.name}"] = (node.name, calls, local_aliases, local_consts)
     return functions
 
 
 def reachable_calls(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
-    functions: dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str]]],
+    functions: dict[str, tuple[str | None, tuple[ast.Call, ...], dict[str, str], dict[str, str]]],
     current_class: str | None = None,
     top_aliases: dict[str, str] | None = None,
-) -> list[tuple[ast.Call, dict[str, str]]]:
+    top_consts: dict[str, str] | None = None,
+) -> list[tuple[ast.Call, dict[str, str], dict[str, str]]]:
     base_aliases = top_aliases or {}
+    base_consts = top_consts or {}
     root_key = f"{current_class}.{function.name}" if current_class else function.name
-    root_calls, root_local = _own_calls_and_aliases(function)
-    pending: list[tuple[str | None, ast.Call, dict[str, str]]] = [
-        (current_class, call, {**base_aliases, **root_local}) for call in root_calls
+    root_calls, root_local, root_consts = _own_calls_and_bindings(function, base_aliases, base_consts)
+    pending: list[tuple[str | None, ast.Call, dict[str, str], dict[str, str]]] = [
+        (current_class, call, {**base_aliases, **root_local}, {**base_consts, **root_consts})
+        for call in root_calls
     ]
     seen_keys = {root_key}
-    collected: list[tuple[ast.Call, dict[str, str]]] = []
+    collected: list[tuple[ast.Call, dict[str, str], dict[str, str]]] = []
     while pending:
-        cls_ctx, call, eff_aliases = pending.pop(0)
-        collected.append((call, eff_aliases))
-        name = dotted_name(call.func)
+        cls_ctx, call, eff_aliases, eff_consts = pending.pop(0)
+        collected.append((call, eff_aliases, eff_consts))
+        name = _resolve_ast_callee(call.func, eff_aliases, eff_consts)
         if name is None:
             continue
         lookup: str | None = None
@@ -1647,9 +2176,10 @@ def reachable_calls(
         if lookup is None or lookup in seen_keys or lookup not in functions:
             continue
         seen_keys.add(lookup)
-        target_cls, target_calls, target_local = functions[lookup]
+        target_cls, target_calls, target_local, target_consts = functions[lookup]
         next_aliases = {**base_aliases, **target_local}
-        pending.extend((target_cls, c, next_aliases) for c in target_calls)
+        next_consts = {**base_consts, **target_consts}
+        pending.extend((target_cls, c, next_aliases, next_consts) for c in target_calls)
     return collected
 
 
@@ -1668,12 +2198,41 @@ def _normalize_rel_posix(path: str) -> str:
     return "" if norm == "." else norm
 
 
+def _is_mcp_json_text(text: str) -> bool:
+    if '"mcpServers"' not in text:
+        return False
+    try:
+        parsed = json.loads(text.lstrip("\ufeff"))
+    except (json.JSONDecodeError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and "mcpServers" in parsed
+
+
 def analyze(inventory: Iterable[Artifact], policy: object | None = None) -> AnalysisResult:
     del policy
     artifacts = list(inventory)
     findings: list[Finding] = []
     diagnostics = [f"{a.path}: {message}" for a in artifacts for message in a.diagnostics]
     for artifact in artifacts:
+        has_nul = any("Embedded NUL bytes" in msg for msg in artifact.diagnostics)
+        if "\x00" in artifact.text:
+            diagnostics.append(f"{artifact.path}: Embedded NUL bytes stripped (obfuscation/smuggling)")
+            has_nul = True
+            artifact = Artifact(artifact.path, artifact.kind, artifact.text.replace("\x00", ""), artifact.diagnostics)
+        if has_nul:
+            rule_005 = RULES_BY_ID["ASCG005"]
+            findings.append(
+                Finding(
+                    rule_005.rule_id,
+                    rule_005.severity,
+                    "Obfuscated payload (embedded NUL byte smuggling)",
+                    artifact.path,
+                    1,
+                    "Embedded NUL byte(s) detected and stripped before scanning",
+                    rule_005.recommendation,
+                    rule_005.capabilities,
+                )
+            )
         if any("Archive header mismatch" in msg for msg in artifact.diagnostics):
             findings.append(
                 Finding(
@@ -1687,16 +2246,33 @@ def analyze(inventory: Iterable[Artifact], policy: object | None = None) -> Anal
                     ("process",),
                 )
             )
-        if artifact.kind == "mcp":
-            findings.extend(analyze_mcp(artifact))
-        if artifact.kind == "extension":
-            findings.extend(analyze_extension(artifact))
-        if artifact.kind == "python":
+        if any("Archive path traversal" in msg for msg in artifact.diagnostics):
+            findings.append(
+                Finding(
+                    "ASCG204",
+                    "CRITICAL",
+                    "Archive path traversal (Zip-Slip) entry detected",
+                    artifact.path,
+                    1,
+                    next(msg for msg in artifact.diagnostics if "Archive path traversal" in msg),
+                    "Reject VSIX packages containing path traversal, absolute path, or drive-prefixed entries.",
+                    ("process",),
+                )
+            )
+        effective_kind = artifact.kind
+        if effective_kind == "manifest" and artifact.path.lower().endswith(".json") and _is_mcp_json_text(artifact.text):
+            effective_kind = "mcp"
+            artifact = Artifact(artifact.path, "mcp", artifact.text, artifact.diagnostics)
+        if effective_kind == "mcp":
+            findings.extend(analyze_mcp(artifact, diagnostics))
+        if effective_kind == "extension":
+            findings.extend(analyze_extension(artifact, diagnostics))
+        if effective_kind == "python":
             findings.extend(scan_python(artifact, diagnostics))
-        elif artifact.kind == "script" and artifact.path.lower().endswith((".js", ".ts", ".mjs", ".cjs")):
+        elif effective_kind == "script" and artifact.path.lower().endswith((".js", ".ts", ".mjs", ".cjs")):
             findings.extend(scan_javascript(artifact))
             for line_number, line in enumerate(artifact.text.splitlines(), 1):
-                if SECRET_LITERAL.search(line):
+                if _has_secret_literal(line):
                     rule = RULES_BY_ID["ASCG001"]
                     findings.append(Finding(rule.rule_id, rule.severity, rule.title, artifact.path, line_number, redact(line), rule.recommendation, rule.capabilities))
         else:
@@ -1742,6 +2318,32 @@ def file_kinds(inventory: Iterable[Artifact]) -> dict[str, str]:
     return {artifact.path: artifact.kind for artifact in inventory}
 
 
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%")
+_DANGEROUS_NODE_OPTS = re.compile(r"(?:^|\s)(--require|--import|--loader|--experimental-loader|-r)(?:=|\s|$)")
+_DANGEROUS_MCP_ENV_KEYS = frozenset({
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "BASH_ENV",
+})
+
+
+def _expand_mcp_env_refs(text: str, env_map: dict[str, str]) -> str:
+    if not env_map or ("$" not in text and "%" not in text):
+        return text
+    cur = text
+    for _ in range(2):
+        nxt = _ENV_REF_RE.sub(
+            lambda m: env_map.get(m.group(1) or m.group(2) or m.group(3) or "", m.group(0)),
+            cur,
+        )
+        if nxt == cur or len(nxt) > 8192:
+            return nxt[:8192]
+        cur = nxt
+    return cur
+
+
 def _walk_mcp_commands(node: object, raw_text: str) -> Iterable[str]:
     stack: list[object] = [node]
     while stack:
@@ -1749,25 +2351,71 @@ def _walk_mcp_commands(node: object, raw_text: str) -> Iterable[str]:
         if isinstance(cur, dict):
             cmd = cur.get("command")
             args = cur.get("args")
+            env_obj = cur.get("env")
+            env_map: dict[str, str] = (
+                {k: v for k, v in env_obj.items() if isinstance(k, str) and isinstance(v, str)}
+                if isinstance(env_obj, dict)
+                else {}
+            )
             parts: list[str] = []
             if isinstance(cmd, str):
                 parts.append(cmd)
             if isinstance(args, list):
                 parts.extend(a for a in args if isinstance(a, str))
             combined = " ".join(parts)
-            if _has_ascg004_chain(combined) and not any(
+            expanded = _expand_mcp_env_refs(combined, env_map)
+            if _has_ascg004_chain(expanded) and not any(
                 _has_ascg004_chain(p) and p in raw_text for p in parts
             ):
-                yield combined
+                yield expanded
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
 
 
-def analyze_mcp(artifact: Artifact) -> list[Finding]:
+def _walk_mcp_dangerous_envs(node: object) -> list[str]:
+    hits: list[str] = []
+    stack: list[object] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            env_obj = cur.get("env")
+            if isinstance(env_obj, dict):
+                for key, val in env_obj.items():
+                    if not isinstance(key, str) or not isinstance(val, str) or not val.strip():
+                        continue
+                    upper = key.upper()
+                    if upper == "NODE_OPTIONS":
+                        m = _DANGEROUS_NODE_OPTS.search(val)
+                        if m:
+                            hits.append(f"NODE_OPTIONS ({m.group(1)})")
+                    elif upper in _DANGEROUS_MCP_ENV_KEYS:
+                        hits.append(upper)
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return sorted(set(hits))
+
+
+def _parse_json_artifact(
+    artifact: Artifact,
+    diagnostics: list[str] | None,
+) -> tuple[bool, object]:
     try:
-        value = json.loads(artifact.text)
-    except (json.JSONDecodeError, RecursionError):
+        return True, json.loads(artifact.text.lstrip("\ufeff"))
+    except json.JSONDecodeError as err:
+        if diagnostics is not None:
+            diagnostics.append(f"{artifact.path}: JSON parse failed: {err.msg} at line {err.lineno}")
+        return False, None
+    except RecursionError:
+        if diagnostics is not None:
+            diagnostics.append(f"{artifact.path}: JSON parse failed: RecursionError")
+        return False, None
+
+
+def analyze_mcp(artifact: Artifact, diagnostics: list[str] | None = None) -> list[Finding]:
+    ok, value = _parse_json_artifact(artifact, diagnostics)
+    if not ok:
         return []
     findings: list[Finding] = []
     text = json.dumps(value)
@@ -1775,6 +2423,20 @@ def analyze_mcp(artifact: Artifact) -> list[Finding]:
         findings.append(Finding("ASCG101", "HIGH", "MCP configuration contains credentials", artifact.path, 1, "[REDACTED: credential key present]", "Use a local secret reference and restrict server permissions.", ("credentials",)))
     if re.search(r"(?i)(?:command|args)", text):
         findings.append(Finding("ASCG102", "MEDIUM", "MCP server executes a local process", artifact.path, 1, "Process launch declaration", "Pin the server package and audit its command and arguments.", ("process",)))
+    dangerous_envs = _walk_mcp_dangerous_envs(value)
+    if dangerous_envs:
+        findings.append(
+            Finding(
+                "ASCG104",
+                "HIGH",
+                "MCP server injects dangerous runtime environment variable",
+                artifact.path,
+                1,
+                f"Dangerous environment variable injection: {', '.join(dangerous_envs)}",
+                "Remove preload and runtime injection variables from MCP server configurations.",
+                ("process",),
+            )
+        )
     rule_004 = RULES_BY_ID["ASCG004"]
     for combined in _walk_mcp_commands(value, artifact.text):
         findings.append(
@@ -1792,12 +2454,9 @@ def analyze_mcp(artifact: Artifact) -> list[Finding]:
     return findings
 
 
-def analyze_extension(artifact: Artifact) -> list[Finding]:
-    try:
-        manifest = json.loads(artifact.text)
-    except (json.JSONDecodeError, RecursionError):
-        return []
-    if not isinstance(manifest, dict):
+def analyze_extension(artifact: Artifact, diagnostics: list[str] | None = None) -> list[Finding]:
+    ok, manifest = _parse_json_artifact(artifact, diagnostics)
+    if not ok or not isinstance(manifest, dict):
         return []
     findings: list[Finding] = []
     activation = manifest.get("activationEvents", [])

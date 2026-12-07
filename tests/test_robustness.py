@@ -9,6 +9,7 @@ from ascg.inventory import discover
 
 def test_binary_large_and_invalid_utf8_do_not_abort(tmp_path: Path) -> None:
     (tmp_path / "binary.py").write_bytes(b"abc\0def")
+    (tmp_path / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
     (tmp_path / "large.py").write_bytes(b"x" * 1_000_001)
     (tmp_path / "invalid.py").write_bytes(b"print('\xff')")
 
@@ -16,7 +17,9 @@ def test_binary_large_and_invalid_utf8_do_not_abort(tmp_path: Path) -> None:
 
     assert len(artifacts) == 3
     by_path = {artifact.path: artifact for artifact in artifacts}
-    assert by_path["binary.py"].diagnostics == ("Binary content skipped",)
+    assert "image.png" not in by_path
+    assert by_path["binary.py"].diagnostics == ("Embedded NUL bytes stripped (obfuscation/smuggling)",)
+    assert by_path["binary.py"].text == "abcdef"
     assert by_path["large.py"].diagnostics == ("File exceeds 1 MB limit",)
     assert by_path["invalid.py"].diagnostics == ()
     assert "print(" in by_path["invalid.py"].text
