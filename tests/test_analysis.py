@@ -235,8 +235,12 @@ def test_python_ast_obfuscation_branches_delete_unpack_fstring_and_helpers() -> 
 def test_robustness_null_byte_deep_nesting_and_ascg004_redos() -> None:
     null_res = analyze([Artifact("null.py", "python", "x = 'a'\x00eval('1')")])
     assert null_res.diagnostics
-    assert analyze([Artifact("mcp.json", "mcp", "[" * 1500 + "1" + "]" * 1500)]).findings == ()
-    assert analyze([Artifact("package.json", "extension", "{" * 1500 + "}" * 1500)]).findings == ()
+    deep_mcp = analyze([Artifact("mcp.json", "mcp", "[" * 1500 + "1" + "]" * 1500)])
+    assert [f.rule_id for f in deep_mcp.findings] == ["ASCG205"]
+    assert deep_mcp.findings[0].severity == "HIGH"
+    deep_ext = analyze([Artifact("package.json", "extension", "{" * 1500 + "}" * 1500)])
+    assert [f.rule_id for f in deep_ext.findings] == ["ASCG205"]
+    assert deep_ext.findings[0].severity == "HIGH"
 
     t0 = time.perf_counter()
     res = analyze([Artifact("SKILL.md", "skill", "curl " * 8000 + "end")])

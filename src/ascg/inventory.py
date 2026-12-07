@@ -68,11 +68,41 @@ def is_scannable(name: str) -> bool:
     return Path(name).suffix.lower() in TEXT_SUFFIXES or Path(name).name in TEXT_NAMES
 
 
+_MAX_JSON_DEPTH = 256
+
+
+def _json_exceeds_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+    return False
+
+
 def _has_mcp_servers(text: str) -> bool:
     if '"mcpServers"' not in text:
         return False
+    raw = text.lstrip("\ufeff")
+    if _json_exceeds_depth(raw):
+        return True
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
         return False
     return isinstance(parsed, dict) and "mcpServers" in parsed
@@ -279,6 +309,73 @@ def _read_vsix_member(
     return b"".join(chunks), member_bytes, total_bytes, header_tampered
 
 
+_VSIX_ENTRY_EXTS = (".js", ".cjs", ".mjs", ".ts", ".json")
+
+
+def _vsix_allowed_dep_targets(
+    archive: zipfile.ZipFile,
+    raw_fp: BinaryIO,
+    members: list[zipfile.ZipInfo],
+) -> tuple[set[str], set[str]]:
+    allowed_files: set[str] = set()
+    allowed_prefixes: set[str] = set()
+    for info in members:
+        raw_name = info.filename.replace("\\", "/")
+        if not raw_name or _is_zip_slip_path(raw_name):
+            continue
+        relative = posixpath.normpath(raw_name)
+        if relative == ".":
+            continue
+        parts = relative.split("/")
+        if parts[-1].lower() != "package.json" or any(is_dependency_dir(part) for part in parts[:-1]):
+            continue
+        _, _, _, _, _, lfh_raw_name, _ = _read_lfh_header(raw_fp, info)
+        if _is_zip_slip_path(lfh_raw_name.replace("\\", "/")):
+            continue
+        raw, member_bytes, _, _ = _read_vsix_member(archive, raw_fp, info, 0)
+        if member_bytes > MAX_FILE_BYTES:
+            continue
+        text = raw.replace(b"\0", b"").decode("utf-8-sig", errors="replace").lstrip("\ufeff")
+        if _json_exceeds_depth(text):
+            continue
+        try:
+            manifest = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        entries: list[str] = []
+        for field in ("main", "browser", "module", "bin"):
+            val = manifest.get(field)
+            if isinstance(val, str):
+                entries.append(val)
+            elif isinstance(val, dict):
+                entries.extend(v for v in val.values() if isinstance(v, str))
+        pkg_dir = "/".join(parts[:-1])
+        for entry in entries:
+            clean = entry.strip().replace("\\", "/")
+            if not clean:
+                continue
+            joined = posixpath.normpath(f"{pkg_dir}/{clean}" if pkg_dir else clean)
+            if joined in {"", ".", ".."} or joined.startswith(("../", "/")):
+                continue
+            segs = joined.split("/")
+            dep_idx = next((idx for idx, seg in enumerate(segs) if is_dependency_dir(seg)), None)
+            if dep_idx is None:
+                continue
+            allowed_files.add(joined)
+            for ext in _VSIX_ENTRY_EXTS:
+                allowed_files.add(f"{joined}{ext}")
+            if len(segs) == dep_idx + 1:
+                for ext in _VSIX_ENTRY_EXTS:
+                    allowed_files.add(f"{joined}/index{ext}")
+            elif segs[dep_idx + 1].startswith("@") and len(segs) >= dep_idx + 3:
+                allowed_prefixes.add("/".join(segs[: dep_idx + 3]) + "/")
+            else:
+                allowed_prefixes.add("/".join(segs[: dep_idx + 2]) + "/")
+    return allowed_files, allowed_prefixes
+
+
 def discover_vsix(path: Path) -> list[Artifact]:
     artifacts: list[Artifact] = []
     try:
@@ -289,6 +386,9 @@ def discover_vsix(path: Path) -> list[Artifact]:
             )
             if len(members) > MAX_ARCHIVE_MEMBERS:
                 return [Artifact("", "skipped", "", (f"Archive exceeds {MAX_ARCHIVE_MEMBERS} members",))]
+            allowed_dep_files, allowed_dep_prefixes = _vsix_allowed_dep_targets(
+                archive, raw_fp, members
+            )
             total_bytes = 0
             for info in members:
                 raw_name = info.filename.replace("\\", "/")
@@ -317,7 +417,12 @@ def discover_vsix(path: Path) -> list[Artifact]:
                     continue
                 parts = relative.split("/")
                 scan_path = relative
-                if any(is_dependency_dir(part) for part in parts[:-1]) or not is_scannable(relative):
+                in_dep_dir = any(is_dependency_dir(part) for part in parts[:-1])
+                dep_allowed = in_dep_dir and (
+                    relative in allowed_dep_files
+                    or any(relative.startswith(prefix) for prefix in allowed_dep_prefixes)
+                )
+                if (in_dep_dir and not dep_allowed) or not is_scannable(relative):
                     if not lfh_mismatch:
                         continue
                     lfh_rel = posixpath.normpath(lfh_posix)

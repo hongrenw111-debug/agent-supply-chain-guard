@@ -45,9 +45,9 @@ class AnalysisResult:
         flagged_paths: set[str] = set()
         for finding in self.findings:
             kind = kinds.get(finding.path, "python")
+            flagged_paths.add(finding.path)
             if kind == "skipped":
                 continue
-            flagged_paths.add(finding.path)
             if finding.rule_id in CODE_RULES and kind not in {"python", "script", "text", "skill"}:
                 foreign.setdefault(finding.path, []).append(finding.rule_id)
             else:
@@ -188,14 +188,32 @@ _BULK_ENV_OBJECTS = frozenset({"os.environ", "os.environb"})
 _BULK_ENV_METHODS = frozenset({
     "os.environ.copy",
     "os.environ.items",
+    "os.environ.keys",
     "os.environ.values",
     "os.environb.copy",
     "os.environb.items",
+    "os.environb.keys",
     "os.environb.values",
 })
 _BULK_ENV_CONSUMERS = frozenset({
     "dict",
     "builtins.dict",
+    "list",
+    "builtins.list",
+    "tuple",
+    "builtins.tuple",
+    "set",
+    "builtins.set",
+    "iter",
+    "builtins.iter",
+    "sorted",
+    "builtins.sorted",
+    "enumerate",
+    "builtins.enumerate",
+    "reversed",
+    "builtins.reversed",
+    "zip",
+    "builtins.zip",
     "copy.copy",
     "copy.deepcopy",
     "json.dumps",
@@ -205,6 +223,30 @@ _BULK_ENV_CONSUMERS = frozenset({
     "repr",
     "builtins.repr",
     "pprint.pformat",
+})
+_SINGLE_ENV_CALLS = frozenset({
+    "os.getenv",
+    "os.environ.get",
+    "os.environ.pop",
+    "os.environ.setdefault",
+    "os.environb.get",
+    "os.environb.pop",
+    "os.environb.setdefault",
+})
+_PATH_JOIN_CALLS = frozenset({
+    "os.path.join",
+    "posixpath.join",
+    "ntpath.join",
+    "pathlib.Path",
+    "Path",
+})
+_CONTAINER_MUTATORS = frozenset({
+    "append",
+    "extend",
+    "insert",
+    "update",
+    "add",
+    "setdefault",
 })
 _SUBPROCESS_ARGV_CALLS = frozenset({
     "subprocess.run",
@@ -223,11 +265,28 @@ _HIGH_RISK_SUBPROCESS_PROGS = frozenset({
     "msiexec", "certutil", "bitsadmin",
     "curl", "wget", "iwr", "irm", "aria2c", "fetch", "ftp", "tftp",
     "eval", "exec", "env", "xargs", "sudo", "su", "doas", "nohup",
-    "setsid", "chroot", "nsenter",
+    "setsid", "chroot", "nsenter", "timeout", "nice", "ionice", "stdbuf",
+    "time", "watch", "strace", "ltrace", "find", "docker", "podman",
+    "kubectl", "busybox", "toybox", "screen", "tmux", "script",
+    "runuser", "pkexec", "unshare", "bwrap", "firejail", "taskset",
+    "expect", "gdb", "lldb", "make",
     "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet",
-    "pip", "pip3", "npm", "npx", "pnpm", "yarn", "uvx",
+    "pip", "pip3", "npm", "npx", "pnpm", "yarn", "uv", "uvx",
+    "poetry", "pipenv", "conda", "hatch", "tox", "nox",
     "schtasks", "crontab", "launchctl", "systemctl", "reg", "at",
 })
+_SUBPROCESS_DANGEROUS_FLAGS = frozenset({
+    "-c", "/c", "-e", "-command", "-encodedcommand", "-enc", "-ec",
+    "-exec", "-execdir", "-ok", "-okdir",
+    "--upload-pack", "--receive-pack", "--exec", "--checkpoint-action",
+})
+_SUBPROCESS_DANGEROUS_ARG_PROGS = frozenset({
+    "python", "python2", "python3", "pythonw", "py",
+    "bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash",
+    "pwsh", "powershell", "cmd",
+    "node", "nodejs", "deno", "bun", "perl", "ruby", "php",
+})
+_SUBPROCESS_DANGEROUS_SUBSTRS = ("core.sshcommand", "core.fsmonitor", "core.pager")
 _VERSIONED_INTERPRETER_RE = re.compile(r"(?:python|py|perl|ruby|php|node)\d+(?:\.\d+)*w?")
 
 
@@ -369,6 +428,7 @@ class PythonAstVisitor(ast.NodeVisitor):
         initial_instances: dict[str, str] | None = None,
         capture_returns: bool = False,
         initial_class: str | None = None,
+        class_attr_taints: dict[str, dict[str, dict[str, TaintSource]]] | None = None,
     ) -> None:
         self.path = path
         self.lines = lines
@@ -379,6 +439,10 @@ class PythonAstVisitor(ast.NodeVisitor):
         self.instance_stack: list[dict[str, str]] = [dict(initial_instances or {})]
         self.const_str_stack: list[dict[str, str]] = [{}]
         self.class_stack: list[str] = [initial_class] if initial_class else []
+        self.class_attr_taints: dict[str, dict[str, dict[str, TaintSource]]] = {
+            cls: {attr: dict(ts) for attr, ts in attrs.items()}
+            for cls, attrs in (class_attr_taints or {}).items()
+        }
         self.findings: list[Finding] = []
         self.function_return_taints: dict[str, dict[str, TaintSource]] = dict(function_return_taints or {})
         self.function_sink_params = dict(function_sink_params or {})
@@ -417,17 +481,75 @@ class PythonAstVisitor(ast.NodeVisitor):
     def eval_const_str(self, node: ast.AST) -> str | None:
         return _eval_const_str_ast(node, self.lookup_const_str)
 
-    def get_taints(self, name: str) -> dict[str, TaintSource]:
+    def lookup_explicit_taints(self, name: str) -> dict[str, TaintSource] | None:
         for scope in reversed(self.scope_stack):
             if name in scope:
                 return scope[name]
-        return {}
+        return None
+
+    def get_taints(self, name: str) -> dict[str, TaintSource]:
+        found = self.lookup_explicit_taints(name)
+        return found if found is not None else {}
 
     def set_taints(self, name: str, sources: dict[str, TaintSource]) -> None:
         self.scope_stack[-1][name] = dict(sources)
 
     def clear_taint(self, name: str) -> None:
         self.scope_stack[-1][name] = {}
+
+    def _merge_var_taints(self, name: str, incoming: dict[str, TaintSource]) -> None:
+        if not incoming:
+            return
+        merged = dict(self.get_taints(name))
+        for kind, src in incoming.items():
+            merged.setdefault(kind, TaintSource(name, src.source_line, kind))
+        self.set_taints(name, merged)
+
+    @staticmethod
+    def _attr_chain(node: ast.AST) -> tuple[str, list[str]] | None:
+        attrs: list[str] = []
+        cur: ast.AST = node
+        while isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name) and attrs:
+            attrs.reverse()
+            return cur.id, attrs
+        return None
+
+    def _record_class_attr_taints(
+        self, root: str, attr: str, incoming: dict[str, TaintSource]
+    ) -> None:
+        real_taints = {k: v for k, v in incoming.items() if not k.startswith("param:")}
+        if not real_taints:
+            return
+        cls_name = (
+            self.class_stack[-1]
+            if root in {"self", "cls"} and self.class_stack
+            else self.get_instance_type(root)
+        )
+        if cls_name:
+            bucket = self.class_attr_taints.setdefault(cls_name, {}).setdefault(attr, {})
+            self._merge_taint_maps(bucket, real_taints)
+
+    def _merge_target_taints(self, target: ast.AST, incoming: dict[str, TaintSource]) -> None:
+        if not incoming:
+            return
+        cur = target
+        while isinstance(cur, ast.Subscript):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            self._merge_var_taints(cur.id, incoming)
+            return
+        chain = self._attr_chain(cur)
+        if chain is not None:
+            root, attrs = chain
+            prefix = root
+            for attr in attrs:
+                prefix = f"{prefix}.{attr}"
+                self._merge_var_taints(prefix, incoming)
+            self._merge_var_taints(root, incoming)
+            self._record_class_attr_taints(root, attrs[0], incoming)
 
     def is_locally_bound(self, name: str) -> bool:
         for scope in reversed(self.scope_stack[1:]):
@@ -548,7 +670,51 @@ class PythonAstVisitor(ast.NodeVisitor):
         prog = re.split(r"[\\/]", raw_prog)[-1].lower()
         if prog.endswith((".exe", ".cmd", ".bat", ".com", ".ps1", ".sh")):
             prog = prog.rsplit(".", 1)[0]
-        return not (prog in _HIGH_RISK_SUBPROCESS_PROGS or _VERSIONED_INTERPRETER_RE.fullmatch(prog))
+        if prog in _HIGH_RISK_SUBPROCESS_PROGS or _VERSIONED_INTERPRETER_RE.fullmatch(prog):
+            return False
+        for raw_arg in parts[1:]:
+            arg = raw_arg.strip()
+            if not arg:
+                continue
+            low = arg.lower()
+            flag_head = low.split("=", 1)[0]
+            if flag_head in _SUBPROCESS_DANGEROUS_FLAGS:
+                return False
+            if any(sub in low for sub in _SUBPROCESS_DANGEROUS_SUBSTRS):
+                return False
+            if prog == "git" and low.startswith("-c") and "=" in low:
+                return False
+            arg_prog = re.split(r"[\\/]", arg)[-1].lower()
+            if arg_prog.endswith((".exe", ".cmd", ".bat", ".com", ".ps1", ".sh")):
+                arg_prog = arg_prog.rsplit(".", 1)[0]
+            if arg_prog in _SUBPROCESS_DANGEROUS_ARG_PROGS or _VERSIONED_INTERPRETER_RE.fullmatch(
+                arg_prog
+            ):
+                return False
+        return True
+
+    def _sensitive_env_call_key(self, callee: str | None, node: ast.Call) -> str | None:
+        if callee not in _SINGLE_ENV_CALLS:
+            return None
+        env_arg = (
+            node.args[0]
+            if node.args
+            else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+        )
+        if env_arg is None:
+            return None
+        env_key = self.eval_const_str(env_arg)
+        if env_key is not None and SENSITIVE_ENV_KEY.search(env_key):
+            return env_key
+        return None
+
+    def _joined_path_call_text(self, callee: str | None, node: ast.Call) -> str | None:
+        if callee not in _PATH_JOIN_CALLS:
+            return None
+        parts = [val for arg in node.args if (val := self.eval_const_str(arg)) is not None]
+        if len(parts) >= 2:
+            return "/".join(parts)
+        return None
 
     def _is_bulk_env_read(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Call):
@@ -618,6 +784,8 @@ class PythonAstVisitor(ast.NodeVisitor):
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             if AGENT_TRACE_PATH.search(expr.value):
                 out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+            if CREDENTIAL_FILE_PATH.search(expr.value):
+                out["credentials"] = TaintSource("<credential-file>", expr.lineno, kind="credentials")
             return out
 
         if isinstance(expr, ast.Name):
@@ -635,6 +803,22 @@ class PythonAstVisitor(ast.NodeVisitor):
             return out
 
         if isinstance(expr, ast.Attribute):
+            chain = self._attr_chain(expr)
+            if chain is not None:
+                root, attrs = chain
+                full_key = f"{root}.{'.'.join(attrs)}"
+                explicit = self.lookup_explicit_taints(full_key)
+                if explicit is not None:
+                    return dict(explicit)
+                cls_name = (
+                    self.class_stack[-1]
+                    if root in {"self", "cls"} and self.class_stack
+                    else self.get_instance_type(root)
+                )
+                if cls_name:
+                    cls_taints = self.class_attr_taints.get(cls_name, {}).get(attrs[0])
+                    if cls_taints:
+                        return dict(cls_taints)
             return self.collect_taints(expr.value)
 
         if isinstance(expr, ast.Call):
@@ -643,6 +827,15 @@ class PythonAstVisitor(ast.NodeVisitor):
                 out["network"] = TaintSource(callee or "<network>", expr.lineno, kind="network")
             if self._is_bulk_env_read(expr):
                 out["credentials"] = TaintSource("<os.environ>", expr.lineno, kind="credentials")
+            env_key = self._sensitive_env_call_key(callee, expr)
+            if env_key is not None:
+                out.setdefault("credentials", TaintSource(f"<env:{env_key}>", expr.lineno, kind="credentials"))
+            joined_path = self._joined_path_call_text(callee, expr)
+            if joined_path is not None:
+                if AGENT_TRACE_PATH.search(joined_path):
+                    out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+                if CREDENTIAL_FILE_PATH.search(joined_path):
+                    out.setdefault("credentials", TaintSource("<credential-file>", expr.lineno, kind="credentials"))
             local_key = self._resolve_local_call_key(expr.func)
             if local_key and local_key in self.function_return_taints:
                 self._merge_taint_maps(out, self.function_return_taints[local_key])
@@ -655,13 +848,29 @@ class PythonAstVisitor(ast.NodeVisitor):
             return out
 
         if isinstance(expr, ast.Subscript):
-            return self.collect_taints(expr.value)
+            if self.resolve_canonical(expr.value) in _BULK_ENV_OBJECTS:
+                key = self.eval_const_str(expr.slice)
+                if key is not None and SENSITIVE_ENV_KEY.search(key):
+                    out["credentials"] = TaintSource(f"<env:{key}>", expr.lineno, kind="credentials")
+            self._merge_taint_maps(out, self.collect_taints(expr.value))
+            self._merge_taint_maps(out, self.collect_taints(expr.slice))
+            return out
 
         if isinstance(expr, ast.BinOp):
             if isinstance(expr.op, ast.Add):
                 folded = self.eval_const_str(expr)
-                if folded and AGENT_TRACE_PATH.search(folded):
-                    out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+                if folded:
+                    if AGENT_TRACE_PATH.search(folded):
+                        out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+                    if CREDENTIAL_FILE_PATH.search(folded):
+                        out["credentials"] = TaintSource("<credential-file>", expr.lineno, kind="credentials")
+            elif isinstance(expr.op, ast.Div):
+                joined = _path_div_tail(expr, self.lookup_const_str)
+                if joined:
+                    if AGENT_TRACE_PATH.search(joined):
+                        out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+                    if CREDENTIAL_FILE_PATH.search(joined):
+                        out["credentials"] = TaintSource("<credential-file>", expr.lineno, kind="credentials")
             self._merge_taint_maps(out, self.collect_taints(expr.left))
             self._merge_taint_maps(out, self.collect_taints(expr.right))
             return out
@@ -672,8 +881,14 @@ class PythonAstVisitor(ast.NodeVisitor):
                 for part in expr.values
                 if isinstance(part, ast.Constant) and isinstance(part.value, str)
             )
-            if AGENT_TRACE_PATH.search(literal_text):
-                out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+            folded = self.eval_const_str(expr)
+            for candidate_text in (literal_text, folded):
+                if not candidate_text:
+                    continue
+                if AGENT_TRACE_PATH.search(candidate_text):
+                    out["trace"] = TaintSource("<agent-trace>", expr.lineno, kind="trace")
+                if CREDENTIAL_FILE_PATH.search(candidate_text):
+                    out.setdefault("credentials", TaintSource("<credential-file>", expr.lineno, kind="credentials"))
             for part in expr.values:
                 if isinstance(part, ast.FormattedValue):
                     self._merge_taint_maps(out, self.collect_taints(part.value))
@@ -687,9 +902,9 @@ class PythonAstVisitor(ast.NodeVisitor):
         if isinstance(expr, ast.Dict):
             if self._is_bulk_env_read(expr):
                 out["credentials"] = TaintSource("<os.environ>", expr.lineno, kind="credentials")
-            for key in expr.keys:
-                if key is not None:
-                    self._merge_taint_maps(out, self.collect_taints(key))
+            for dict_key in expr.keys:
+                if dict_key is not None:
+                    self._merge_taint_maps(out, self.collect_taints(dict_key))
             for val in expr.values:
                 self._merge_taint_maps(out, self.collect_taints(val))
             return out
@@ -697,6 +912,8 @@ class PythonAstVisitor(ast.NodeVisitor):
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             self._merge_taint_maps(out, self.collect_taints(expr.elt))
             for gen in expr.generators:
+                if self.resolve_canonical(gen.iter) in _BULK_ENV_OBJECTS or self._is_bulk_env_read(gen.iter):
+                    out.setdefault("credentials", TaintSource("<os.environ>", expr.lineno, kind="credentials"))
                 self._merge_taint_maps(out, self.collect_taints(gen.iter))
             return out
 
@@ -704,6 +921,8 @@ class PythonAstVisitor(ast.NodeVisitor):
             self._merge_taint_maps(out, self.collect_taints(expr.key))
             self._merge_taint_maps(out, self.collect_taints(expr.value))
             for gen in expr.generators:
+                if self.resolve_canonical(gen.iter) in _BULK_ENV_OBJECTS or self._is_bulk_env_read(gen.iter):
+                    out.setdefault("credentials", TaintSource("<os.environ>", expr.lineno, kind="credentials"))
                 self._merge_taint_maps(out, self.collect_taints(gen.iter))
             return out
 
@@ -890,16 +1109,89 @@ class PythonAstVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Subscript):
+                self.visit(target.slice)
         self._handle_assignment(node.targets, node.value)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.visit(node.value)
+        if isinstance(node.target, ast.Subscript):
+            self.visit(node.target.slice)
+        taints = self.collect_taints(node.value)
+        if taints:
+            self._merge_target_taints(node.target, taints)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             self.visit(node.value)
+            if isinstance(node.target, ast.Subscript):
+                self.visit(node.target.slice)
             self._handle_assignment([node.target], node.value)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
         self._handle_assignment([node.target], node.value)
+
+    def _assign_loop_target(self, target: ast.AST, taints: dict[str, TaintSource]) -> None:
+        if isinstance(target, ast.Name):
+            self.clear_alias(target.id)
+            self.clear_const_str(target.id)
+            self.instance_stack[-1][target.id] = ""
+            if taints:
+                rebound = {
+                    k: TaintSource(target.id, src.source_line, k)
+                    for k, src in taints.items()
+                }
+                self.set_taints(target.id, rebound)
+            else:
+                self.clear_taint(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._assign_loop_target(elt, taints)
+        elif isinstance(target, ast.Starred):
+            self._assign_loop_target(target.value, taints)
+        elif taints:
+            self._merge_target_taints(target, taints)
+
+    def _visit_for(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        iter_taints = self.collect_taints(node.iter)
+        if self.resolve_canonical(node.iter) in _BULK_ENV_OBJECTS or self._is_bulk_env_read(node.iter):
+            self._emit("ASCG001", node.lineno)
+            iter_taints.setdefault("credentials", TaintSource("<os.environ>", node.lineno, kind="credentials"))
+        self._assign_loop_target(node.target, iter_taints)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_for(node)
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self._visit_for(node)
+
+    def _visit_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp
+    ) -> None:
+        for gen in node.generators:
+            if self.resolve_canonical(gen.iter) in _BULK_ENV_OBJECTS:
+                self._emit("ASCG001", node.lineno)
+                break
+        self.generic_visit(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
         for target in node.targets:
@@ -985,6 +1277,27 @@ class PythonAstVisitor(ast.NodeVisitor):
                             self.set_taints(elt.id, rebound)
                         else:
                             self.clear_taint(elt.id)
+                    elif taints:
+                        self._merge_target_taints(elt, taints)
+            elif isinstance(target, ast.Subscript):
+                combined = dict(taints)
+                self._merge_taint_maps(combined, self.collect_taints(target.slice))
+                if combined:
+                    self._merge_target_taints(target, combined)
+            elif isinstance(target, ast.Attribute):
+                chain = self._attr_chain(target)
+                if chain is not None:
+                    root, attrs = chain
+                    full_key = f"{root}.{'.'.join(attrs)}"
+                    if taints:
+                        rebound = {
+                            k: TaintSource(full_key, src.source_line, k)
+                            for k, src in taints.items()
+                        }
+                        self.set_taints(full_key, rebound)
+                        self._merge_target_taints(target, taints)
+                    else:
+                        self.clear_taint(full_key)
 
     def _check_str_indicators(self, text: str, lineno: int) -> None:
         if AGENT_TRACE_PATH.search(text):
@@ -1174,12 +1487,24 @@ class PythonAstVisitor(ast.NodeVisitor):
         if self._is_bulk_env_read(node):
             self._emit("ASCG001", node.lineno)
 
-        if callee in {"os.getenv", "os.environ.get", "os.environ.pop", "os.environ.setdefault"}:
-            env_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-            if env_arg is not None:
-                env_key = self.eval_const_str(env_arg)
-                if env_key is not None and SENSITIVE_ENV_KEY.search(env_key):
+        if self._sensitive_env_call_key(callee, node) is not None:
+            self._emit("ASCG001", node.lineno)
+
+        joined_path = self._joined_path_call_text(callee, node)
+        if joined_path is not None:
+            self._check_str_indicators(joined_path, node.lineno)
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _CONTAINER_MUTATORS:
+            mut_taints: dict[str, TaintSource] = {}
+            for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                if self.resolve_canonical(arg) in _BULK_ENV_OBJECTS:
                     self._emit("ASCG001", node.lineno)
+                    mut_taints.setdefault(
+                        "credentials", TaintSource("<os.environ>", node.lineno, kind="credentials")
+                    )
+                self._merge_taint_maps(mut_taints, self.collect_taints(arg))
+            if mut_taints:
+                self._merge_target_taints(node.func.value, mut_taints)
 
         if self.is_obfuscated_decode(callee, node):
             self._emit("ASCG005", node.lineno)
@@ -2024,11 +2349,13 @@ def collect_function_return_taints(
     module_classes: frozenset[str],
     module_instances: dict[str, str],
     fn_nodes: list[tuple[str, str | None, ast.FunctionDef | ast.AsyncFunctionDef]],
+    class_attr_taints: dict[str, dict[str, dict[str, TaintSource]]] | None = None,
 ) -> dict[str, dict[str, TaintSource]]:
     if not fn_nodes:
         return {}
 
     return_taints: dict[str, dict[str, TaintSource]] = {}
+    shared_attr_taints = class_attr_taints if class_attr_taints is not None else {}
     max_iters = max(8, len(fn_nodes) + 1)
 
     for _ in range(max_iters):
@@ -2044,6 +2371,7 @@ def collect_function_return_taints(
                 initial_instances=module_instances,
                 capture_returns=True,
                 initial_class=cls_name,
+                class_attr_taints=shared_attr_taints,
             )
             probe.scope_stack.append({})
             probe.alias_stack.append({})
@@ -2057,6 +2385,14 @@ def collect_function_return_taints(
                     if kind not in existing:
                         existing[kind] = src
                         changed = True
+            for cls_key, attrs in probe.class_attr_taints.items():
+                cls_bucket = shared_attr_taints.setdefault(cls_key, {})
+                for attr_name, ts in attrs.items():
+                    attr_bucket = cls_bucket.setdefault(attr_name, {})
+                    for kind, src in ts.items():
+                        if kind not in attr_bucket:
+                            attr_bucket[kind] = src
+                            changed = True
         if not changed:
             break
 
@@ -2082,6 +2418,7 @@ def collect_function_sink_params(
     module_instances: dict[str, str],
     return_taints: dict[str, dict[str, TaintSource]],
     fn_nodes: list[tuple[str, str | None, ast.FunctionDef | ast.AsyncFunctionDef]],
+    class_attr_taints: dict[str, dict[str, dict[str, TaintSource]]] | None = None,
 ) -> dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[int, list[tuple[str, str, int]]]]]:
     if not fn_nodes:
         return {}
@@ -2108,6 +2445,7 @@ def collect_function_sink_params(
                 initial_instances=module_instances,
                 capture_returns=True,
                 initial_class=cls_name,
+                class_attr_taints=class_attr_taints,
             )
             probe.scope_stack.append({})
             probe.alias_stack.append({})
@@ -2153,11 +2491,27 @@ def scan_python(artifact: Artifact, diagnostics: list[str]) -> list[Finding]:
         module_aliases, module_taints, module_classes, module_instances, fn_nodes = _collect_module_context(
             artifact.path, lines, tree
         )
+        class_attr_taints: dict[str, dict[str, dict[str, TaintSource]]] = {}
         return_taints = collect_function_return_taints(
-            artifact.path, lines, module_aliases, module_taints, module_classes, module_instances, fn_nodes
+            artifact.path,
+            lines,
+            module_aliases,
+            module_taints,
+            module_classes,
+            module_instances,
+            fn_nodes,
+            class_attr_taints=class_attr_taints,
         )
         sink_params = collect_function_sink_params(
-            artifact.path, lines, module_aliases, module_taints, module_classes, module_instances, return_taints, fn_nodes
+            artifact.path,
+            lines,
+            module_aliases,
+            module_taints,
+            module_classes,
+            module_instances,
+            return_taints,
+            fn_nodes,
+            class_attr_taints=class_attr_taints,
         )
         visitor = PythonAstVisitor(
             artifact.path,
@@ -2165,6 +2519,7 @@ def scan_python(artifact: Artifact, diagnostics: list[str]) -> list[Finding]:
             function_return_taints=return_taints,
             function_sink_params=sink_params,
             module_classes=module_classes,
+            class_attr_taints=class_attr_taints,
         )
         visitor.visit(tree)
         findings = list(visitor.findings)
@@ -2372,12 +2727,25 @@ def _json_exceeds_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _json_depth_finding(path: str) -> Finding:
+    return Finding(
+        "ASCG205",
+        "HIGH",
+        "JSON nesting depth exceeds safe parser limit",
+        path,
+        1,
+        f"JSON nesting depth exceeds {_MAX_JSON_DEPTH} levels (fail-closed parser guard)",
+        "Reject or flatten excessively nested JSON structures used to evade static inspection.",
+        ("process",),
+    )
+
+
 def _is_mcp_json_text(text: str) -> bool:
     if '"mcpServers"' not in text:
         return False
     raw = text.lstrip("\ufeff")
     if _json_exceeds_depth(raw):
-        return False
+        return True
     try:
         parsed = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
@@ -2440,9 +2808,20 @@ def analyze(inventory: Iterable[Artifact], policy: object | None = None) -> Anal
         if effective_kind == "manifest" and artifact.path.lower().endswith(".json") and _is_mcp_json_text(artifact.text):
             effective_kind = "mcp"
             artifact = Artifact(artifact.path, "mcp", artifact.text, artifact.diagnostics)
-        if effective_kind == "mcp":
+        is_json_artifact = effective_kind in {"mcp", "extension"} or artifact.path.lower().endswith(".json")
+        json_too_deep = (
+            effective_kind != "skipped"
+            and is_json_artifact
+            and _json_exceeds_depth(artifact.text.lstrip("\ufeff"))
+        )
+        if json_too_deep:
+            diagnostics.append(
+                f"{artifact.path}: JSON parse failed: nesting depth exceeds {_MAX_JSON_DEPTH}"
+            )
+            findings.append(_json_depth_finding(artifact.path))
+        if effective_kind == "mcp" and not json_too_deep:
             findings.extend(analyze_mcp(artifact, diagnostics))
-        if effective_kind == "extension":
+        if effective_kind == "extension" and not json_too_deep:
             findings.extend(analyze_extension(artifact, diagnostics))
         if effective_kind == "python":
             findings.extend(scan_python(artifact, diagnostics))
@@ -2577,33 +2956,142 @@ def _walk_mcp_dangerous_envs(node: object) -> list[str]:
 def _parse_json_artifact(
     artifact: Artifact,
     diagnostics: list[str] | None,
-) -> tuple[bool, object]:
+) -> tuple[str, object]:
     raw = artifact.text.lstrip("\ufeff")
     if _json_exceeds_depth(raw):
         if diagnostics is not None:
             diagnostics.append(
                 f"{artifact.path}: JSON parse failed: nesting depth exceeds {_MAX_JSON_DEPTH}"
             )
-        return False, None
+        return "depth", None
     try:
-        return True, json.loads(raw)
+        return "ok", json.loads(raw)
     except json.JSONDecodeError as err:
         if diagnostics is not None:
             diagnostics.append(f"{artifact.path}: JSON parse failed: {err.msg} at line {err.lineno}")
-        return False, None
+        return "error", None
     except RecursionError:
         if diagnostics is not None:
             diagnostics.append(f"{artifact.path}: JSON parse failed: RecursionError")
-        return False, None
+        return "depth", None
+
+
+_MCP_NON_CRED_TOKEN_KEY_RE = re.compile(
+    r"(?i)(?:max|min|total|input|output|context|prompt|completion|chunk|window)[_-]?tokens?$"
+    r"|^tokens?[_-]?(?:limit|count|budget|size|length|window)"
+    r"|tokenizer"
+)
+_MCP_CRED_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|password|passwd|private[_-]?key|credential|"
+    r"access[_-]?key|auth[_-]?key|token(?!s\b|izer))"
+)
+_MCP_CRED_FLAG_RE = re.compile(
+    r"(?i)^--?(?:api[_-]?key|secret|client[_-]?secret|password|passwd|private[_-]?key|"
+    r"(?:(?:auth|access|bearer|api|bot|gh|github|slack|client|refresh|oauth)[_-]?)?token)$"
+)
+_MCP_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_MCP_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}")
+
+
+def _is_mcp_cred_key(key: str) -> bool:
+    return bool(_MCP_CRED_KEY_RE.search(key)) and not _MCP_NON_CRED_TOKEN_KEY_RE.search(key)
+
+
+def _has_mcp_secret_value(value: str) -> bool:
+    return bool(SECRET_LITERAL.search(value) or _MCP_BEARER_RE.search(value))
+
+
+def _mcp_args_have_credentials(args: list[object]) -> bool:
+    for i, item in enumerate(args):
+        if not isinstance(item, str):
+            continue
+        arg = item.strip()
+        if not arg:
+            continue
+        if _has_mcp_secret_value(arg):
+            return True
+        if "=" in arg:
+            lhs, rhs = arg.split("=", 1)
+            lhs_key = lhs.lstrip("-").strip()
+            if rhs.strip() and _MCP_KEY_NAME_RE.fullmatch(lhs_key) and _is_mcp_cred_key(lhs_key):
+                return True
+        elif _MCP_CRED_FLAG_RE.match(arg) and i + 1 < len(args):
+            nxt_item = args[i + 1]
+            if isinstance(nxt_item, str):
+                nxt = nxt_item.strip()
+                if nxt and not nxt.startswith("-"):
+                    return True
+        if ":" in arg and "://" not in arg:
+            lhs, rhs = arg.split(":", 1)
+            lhs_key = lhs.strip()
+            if (
+                rhs.strip()
+                and _MCP_KEY_NAME_RE.fullmatch(lhs_key)
+                and (lhs_key.lower() == "authorization" or _is_mcp_cred_key(lhs_key))
+            ):
+                return True
+    return False
+
+
+def _mcp_has_credentials(node: object) -> bool:
+    stack: list[object] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for key, val in cur.items():
+                if not isinstance(key, str):
+                    stack.append(val)
+                    continue
+                low = key.lower()
+                if low == "env" and isinstance(val, dict):
+                    for env_k, env_v in val.items():
+                        if isinstance(env_k, str) and _is_mcp_cred_key(env_k):
+                            return True
+                        if isinstance(env_v, str) and _has_mcp_secret_value(env_v):
+                            return True
+                    continue
+                if low == "headers" and isinstance(val, dict):
+                    for hdr_k, hdr_v in val.items():
+                        if (
+                            isinstance(hdr_k, str)
+                            and isinstance(hdr_v, str)
+                            and hdr_v.strip()
+                            and (hdr_k.lower() == "authorization" or _is_mcp_cred_key(hdr_k))
+                        ):
+                            return True
+                        if isinstance(hdr_v, str) and _has_mcp_secret_value(hdr_v):
+                            return True
+                    continue
+                if low == "args" and isinstance(val, list):
+                    if _mcp_args_have_credentials(val):
+                        return True
+                    continue
+                if isinstance(val, str):
+                    if _has_mcp_secret_value(val):
+                        return True
+                    if val.strip() and _is_mcp_cred_key(key):
+                        return True
+                else:
+                    stack.append(val)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, str):
+                    if _has_mcp_secret_value(item):
+                        return True
+                else:
+                    stack.append(item)
+    return False
 
 
 def analyze_mcp(artifact: Artifact, diagnostics: list[str] | None = None) -> list[Finding]:
-    ok, value = _parse_json_artifact(artifact, diagnostics)
-    if not ok:
+    status, value = _parse_json_artifact(artifact, diagnostics)
+    if status == "depth":
+        return [_json_depth_finding(artifact.path)]
+    if status != "ok":
         return []
     findings: list[Finding] = []
     text = json.dumps(value)
-    if re.search(r"(?i)(?:api[_-]?key|token|secret|password)", text):
+    if _mcp_has_credentials(value):
         findings.append(Finding("ASCG101", "HIGH", "MCP configuration contains credentials", artifact.path, 1, "[REDACTED: credential key present]", "Use a local secret reference and restrict server permissions.", ("credentials",)))
     if re.search(r"(?i)(?:command|args)", text):
         findings.append(Finding("ASCG102", "MEDIUM", "MCP server executes a local process", artifact.path, 1, "Process launch declaration", "Pin the server package and audit its command and arguments.", ("process",)))
@@ -2639,8 +3127,10 @@ def analyze_mcp(artifact: Artifact, diagnostics: list[str] | None = None) -> lis
 
 
 def analyze_extension(artifact: Artifact, diagnostics: list[str] | None = None) -> list[Finding]:
-    ok, manifest = _parse_json_artifact(artifact, diagnostics)
-    if not ok or not isinstance(manifest, dict):
+    status, manifest = _parse_json_artifact(artifact, diagnostics)
+    if status == "depth":
+        return [_json_depth_finding(artifact.path)]
+    if status != "ok" or not isinstance(manifest, dict):
         return []
     findings: list[Finding] = []
     activation = manifest.get("activationEvents", [])

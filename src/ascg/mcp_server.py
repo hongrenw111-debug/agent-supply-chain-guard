@@ -106,6 +106,13 @@ _STRUCTURAL_RULES: tuple[RuleCatalogEntry, ...] = (
         "Reject VSIX packages with header mismatches or path traversal entries.",
         ("process",),
     ),
+    RuleCatalogEntry(
+        "ASCG205",
+        "HIGH",
+        "JSON nesting depth exceeds safe parser limit",
+        "Reject or flatten excessively nested JSON structures used to evade static inspection.",
+        ("process",),
+    ),
 )
 
 
@@ -466,7 +473,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ascg_list_rules",
             "description": (
-                "List ASCG's deterministic static security rule catalog (ASCG001 through ASCG204) "
+                "List ASCG's deterministic static security rule catalog (ASCG001 through ASCG205) "
                 "with severities, capabilities, and descriptions."
             ),
             "inputSchema": {
