@@ -42,16 +42,21 @@ class AnalysisResult:
         kinds = kinds or {}
         by_file: dict[str, int] = {}
         foreign: dict[str, list[str]] = {}
+        flagged_paths: set[str] = set()
         for finding in self.findings:
             kind = kinds.get(finding.path, "python")
-            if finding.rule_id in CODE_RULES and kind not in {"python", "script", "text"}:
+            if kind == "skipped":
+                continue
+            flagged_paths.add(finding.path)
+            if finding.rule_id in CODE_RULES and kind not in {"python", "script", "text", "skill"}:
                 foreign.setdefault(finding.path, []).append(finding.rule_id)
-            elif kind not in {"skipped"}:
+            else:
                 by_file[finding.path] = by_file.get(finding.path, 0) + 1
+        flagged_count = min(len(flagged_paths), self.scanned_files)
         return {
             "files": self.scanned_files,
-            "flagged_files": len(by_file),
-            "clean_files": self.scanned_files - len(by_file),
+            "flagged_files": flagged_count,
+            "clean_files": self.scanned_files - flagged_count,
             "findings_by_file": dict(sorted(by_file.items())),
             "foreign_rule_hits": dict(sorted((path, sorted(set(rules))) for path, rules in foreign.items())),
         }
@@ -179,6 +184,51 @@ _SESSION_CONSTRUCTORS: dict[str, str] = {
     "socket.socket": "socket",
     "socket.create_connection": "socket",
 }
+_BULK_ENV_OBJECTS = frozenset({"os.environ", "os.environb"})
+_BULK_ENV_METHODS = frozenset({
+    "os.environ.copy",
+    "os.environ.items",
+    "os.environ.values",
+    "os.environb.copy",
+    "os.environb.items",
+    "os.environb.values",
+})
+_BULK_ENV_CONSUMERS = frozenset({
+    "dict",
+    "builtins.dict",
+    "copy.copy",
+    "copy.deepcopy",
+    "json.dumps",
+    "urllib.parse.urlencode",
+    "str",
+    "builtins.str",
+    "repr",
+    "builtins.repr",
+    "pprint.pformat",
+})
+_SUBPROCESS_ARGV_CALLS = frozenset({
+    "subprocess.run",
+    "subprocess.check_output",
+    "subprocess.check_call",
+    "subprocess.call",
+    "subprocess.Popen",
+})
+_HIGH_RISK_SUBPROCESS_PROGS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash",
+    "cmd", "powershell", "pwsh", "wsl",
+    "python", "python2", "python3", "pythonw", "py",
+    "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua",
+    "awk", "gawk", "nawk", "sed",
+    "osascript", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+    "msiexec", "certutil", "bitsadmin",
+    "curl", "wget", "iwr", "irm", "aria2c", "fetch", "ftp", "tftp",
+    "eval", "exec", "env", "xargs", "sudo", "su", "doas", "nohup",
+    "setsid", "chroot", "nsenter",
+    "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet",
+    "pip", "pip3", "npm", "npx", "pnpm", "yarn", "uvx",
+    "schtasks", "crontab", "launchctl", "systemctl", "reg", "at",
+})
+_VERSIONED_INTERPRETER_RE = re.compile(r"(?:python|py|perl|ruby|php|node)\d+(?:\.\d+)*w?")
 
 
 def _eval_const_str_ast(
@@ -298,6 +348,7 @@ class PythonAstVisitor(ast.NodeVisitor):
         "os.system",
         "os.popen",
         "os.environ",
+        "os.environb",
         "os.getenv",
         "importlib",
         "importlib.import_module",
@@ -461,6 +512,62 @@ class PythonAstVisitor(ast.NodeVisitor):
             or callee.startswith(("subprocess.", "os.spawn", "os.exec"))
         )
 
+    def _is_benign_static_subprocess(self, callee: str | None, node: ast.Call) -> bool:
+        if callee not in _SUBPROCESS_ARGV_CALLS:
+            return False
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return False
+        if isinstance(node.func, ast.Attribute) and not isinstance(
+            node.func.value, (ast.Name, ast.Attribute)
+        ):
+            return False
+        for kw in node.keywords:
+            if kw.arg is None:
+                return False
+            if kw.arg == "shell":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    return False
+            elif kw.arg == "executable":
+                return False
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or len(node.args) > 1:
+            return False
+        if node.args:
+            cmd_node: ast.AST | None = node.args[0]
+        else:
+            cmd_node = next((kw.value for kw in node.keywords if kw.arg == "args"), None)
+        if not isinstance(cmd_node, (ast.List, ast.Tuple)) or not cmd_node.elts:
+            return False
+        parts: list[str] = []
+        for elt in cmd_node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return False
+            parts.append(elt.value)
+        raw_prog = parts[0].strip()
+        if not raw_prog:
+            return False
+        prog = re.split(r"[\\/]", raw_prog)[-1].lower()
+        if prog.endswith((".exe", ".cmd", ".bat", ".com", ".ps1", ".sh")):
+            prog = prog.rsplit(".", 1)[0]
+        return not (prog in _HIGH_RISK_SUBPROCESS_PROGS or _VERSIONED_INTERPRETER_RE.fullmatch(prog))
+
+    def _is_bulk_env_read(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Call):
+            callee = self.resolve_canonical(node.func)
+            if callee in _BULK_ENV_METHODS:
+                return True
+            if callee in _BULK_ENV_CONSUMERS:
+                return any(
+                    self.resolve_canonical(arg) in _BULK_ENV_OBJECTS
+                    for arg in (*node.args, *(kw.value for kw in node.keywords))
+                )
+            return False
+        if isinstance(node, ast.Dict):
+            return any(
+                key is None and self.resolve_canonical(val) in _BULK_ENV_OBJECTS
+                for key, val in zip(node.keys, node.values, strict=False)
+            )
+        return False
+
     def is_obfuscated_decode(self, callee: str | None, node: ast.Call) -> bool:
         if not callee:
             return False
@@ -534,6 +641,8 @@ class PythonAstVisitor(ast.NodeVisitor):
             callee = self.resolve_canonical(expr.func)
             if self.is_network_call(callee):
                 out["network"] = TaintSource(callee or "<network>", expr.lineno, kind="network")
+            if self._is_bulk_env_read(expr):
+                out["credentials"] = TaintSource("<os.environ>", expr.lineno, kind="credentials")
             local_key = self._resolve_local_call_key(expr.func)
             if local_key and local_key in self.function_return_taints:
                 self._merge_taint_maps(out, self.function_return_taints[local_key])
@@ -576,6 +685,8 @@ class PythonAstVisitor(ast.NodeVisitor):
             return out
 
         if isinstance(expr, ast.Dict):
+            if self._is_bulk_env_read(expr):
+                out["credentials"] = TaintSource("<os.environ>", expr.lineno, kind="credentials")
             for key in expr.keys:
                 if key is not None:
                     self._merge_taint_maps(out, self.collect_taints(key))
@@ -603,14 +714,20 @@ class PythonAstVisitor(ast.NodeVisitor):
             return self.lines[lineno - 1]
         return ""
 
-    def _emit(self, rule_id: str, lineno: int, evidence: str | None = None) -> None:
+    def _emit(
+        self,
+        rule_id: str,
+        lineno: int,
+        evidence: str | None = None,
+        severity: str | None = None,
+    ) -> None:
         rule = RULES_BY_ID[rule_id]
         if evidence is None:
             evidence = redact(self._line_text(lineno))
         self.findings.append(
             Finding(
                 rule_id=rule.rule_id,
-                severity=rule.severity,
+                severity=severity or rule.severity,
                 title=rule.title,
                 path=self.path,
                 line=lineno,
@@ -925,8 +1042,13 @@ class PythonAstVisitor(ast.NodeVisitor):
             self._emit("ASCG008", node.lineno)
         self.generic_visit(node)
 
+    def visit_Dict(self, node: ast.Dict) -> None:
+        if self._is_bulk_env_read(node):
+            self._emit("ASCG001", node.lineno)
+        self.generic_visit(node)
+
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if self.resolve_canonical(node.value) == "os.environ":
+        if self.resolve_canonical(node.value) in _BULK_ENV_OBJECTS:
             key = self.eval_const_str(node.slice)
             if key is not None and SENSITIVE_ENV_KEY.search(key):
                 self._emit("ASCG001", node.lineno)
@@ -960,7 +1082,8 @@ class PythonAstVisitor(ast.NodeVisitor):
         callee = self.resolve_canonical(node.func)
 
         if self.is_dynamic_exec(callee):
-            self._emit("ASCG002", node.lineno)
+            exec_severity = "MEDIUM" if self._is_benign_static_subprocess(callee, node) else None
+            self._emit("ASCG002", node.lineno, severity=exec_severity)
             taint_source = self._find_taint(node, kind="network")
             if taint_source is not None:
                 evidence = (
@@ -977,6 +1100,12 @@ class PythonAstVisitor(ast.NodeVisitor):
 
         if self.is_network_call(callee):
             self._emit("ASCG003", node.lineno)
+            direct_env = any(
+                self.resolve_canonical(arg) in _BULK_ENV_OBJECTS
+                for arg in (*node.args, *(kw.value for kw in node.keywords))
+            )
+            if direct_env:
+                self._emit("ASCG001", node.lineno)
             trace_source = self._find_taint(node, kind="trace")
             if trace_source is not None:
                 evidence = (
@@ -984,12 +1113,22 @@ class PythonAstVisitor(ast.NodeVisitor):
                     f"{node.lineno}: {redact(self._line_text(node.lineno))}"
                 )
                 self._emit("ASCG010", node.lineno, evidence=evidence)
+            else:
+                cred_source = self._find_taint(node, kind="credentials")
+                if cred_source is None and direct_env:
+                    cred_source = TaintSource("<os.environ>", node.lineno, kind="credentials")
+                if cred_source is not None:
+                    evidence = (
+                        f"Credential/environment access at line {cred_source.source_line} exfiltrated at line "
+                        f"{node.lineno}: {redact(self._line_text(node.lineno))}"
+                    )
+                    self._emit("ASCG010", node.lineno, evidence=evidence)
             if self.nested_def_depth == 0:
                 for p_idx, p_line in self._find_param_taints(node):
-                    entry = ("ASCG010", "trace", p_line)
                     bucket = self.collected_param_sinks.setdefault(p_idx, [])
-                    if entry not in bucket:
-                        bucket.append(entry)
+                    for entry in (("ASCG010", "trace", p_line), ("ASCG010", "credentials", p_line)):
+                        if entry not in bucket:
+                            bucket.append(entry)
 
         local_key = self._resolve_local_call_key(node.func)
         if local_key and local_key in self.function_sink_params:
@@ -1012,6 +1151,11 @@ class PythonAstVisitor(ast.NodeVisitor):
                                 f"Download at line {src.source_line} executed via {local_key}() "
                                 f"at line {sink_lineno}: {redact(self._line_text(node.lineno))}"
                             )
+                        elif required_kind == "credentials":
+                            evidence = (
+                                f"Credential/environment access at line {src.source_line} exfiltrated via {local_key}() "
+                                f"at line {sink_lineno}: {redact(self._line_text(node.lineno))}"
+                            )
                         else:
                             evidence = (
                                 f"Agent trace access at line {src.source_line} exfiltrated via {local_key}() "
@@ -1026,6 +1170,9 @@ class PythonAstVisitor(ast.NodeVisitor):
                                 bucket = self.collected_param_sinks.setdefault(p_idx, [])
                                 if entry not in bucket:
                                     bucket.append(entry)
+
+        if self._is_bulk_env_read(node):
+            self._emit("ASCG001", node.lineno)
 
         if callee in {"os.getenv", "os.environ.get", "os.environ.pop", "os.environ.setdefault"}:
             env_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
@@ -2332,13 +2479,13 @@ def analyze(inventory: Iterable[Artifact], policy: object | None = None) -> Anal
                 )
             )
 
-    seen: set[tuple[str, int, str]] = set()
-    deduped: list[Finding] = []
+    best_by_key: dict[tuple[str, int, str], Finding] = {}
     for f in findings:
         key = (f.path, f.line, f.rule_id)
-        if key not in seen:
-            seen.add(key)
-            deduped.append(f)
+        prev = best_by_key.get(key)
+        if prev is None or SEVERITIES[f.severity] > SEVERITIES[prev.severity]:
+            best_by_key[key] = f
+    deduped = list(best_by_key.values())
 
     deduped.sort(key=lambda f: (f.path, f.line, f.rule_id))
     return AnalysisResult(tuple(deduped), tuple(sorted(diagnostics)), len(artifacts))
