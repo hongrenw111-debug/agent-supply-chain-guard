@@ -76,9 +76,4 @@ JSON 报告带 `summary` 字段，按文件归因结果，包含 `flagged_files`
 
 ## License
 
-本项目采用 **PolyForm Noncommercial License 1.0.0**（SPDX: `PolyForm-Noncommercial-1.0.0`）许可，详见 [LICENSE](LICENSE)。
-
-- **免费非商业使用**：个人学习、学术科研与非商业用途免费使用、修改与分发（须保留版权声明与本协议条款）。
-- **商业用途须获书面授权**：任何商业化用途（包括但不限于商业产品集成、SaaS 托管、付费应用商店或 Skill 市场上架转售、为商业优势提供服务等）均**必须事先取得作者书面商业许可**。
-- 商业授权联系：`hongrenw111@gmail.com`
-- Required Notice: `Copyright 2026 hongrenw111-debug (https://github.com/hongrenw111-debug)`
+本项目采用 **MIT License** 开源许可（SPDX: `MIT`），个人与商业用途均可自由使用、修改与分发，详见 [LICENSE](LICENSE)。
